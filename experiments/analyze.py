@@ -167,6 +167,23 @@ def select(entity: str, project: str, args, sweeps: list[Sweep], cache: HistoryC
     return sorted(selections, key=lambda s: (s.env, s.method))
 
 
+def _extract_method(run, exp: dict, method_key: str):
+    if method_key == "curriculum":
+        ek = exp.get("env_kwargs", {})
+        ratio = ek.get("distance_reward_curriculum_ratio")
+        length = ek.get("distance_reward_length")
+        if ratio is not None:
+            pct = int(round(float(ratio) * 100))
+            return f"Curriculum {pct}% (0.8 -> 0.1)"
+        elif length is not None:
+            return f"Fixed L={length}"
+        else:
+            return "Fixed"
+    elif method_key == "group":
+        return re.sub(r"\s*\[[^\]]+\]$", "", run.group or run.config.get("config_key", ""))
+    return _get(exp, method_key)
+
+
 def fetch_runs(entity: str, project: str, args, sweeps: list[Sweep], api=None) -> list:
     """The W&B runs that pass every filter; only config and summary are fetched."""
     filters: dict = {}
@@ -183,7 +200,7 @@ def fetch_runs(entity: str, project: str, args, sweeps: list[Sweep], api=None) -
             continue
         if args.env and exp.get("env_name") not in args.env:
             continue
-        method = _get(exp, args.method_key)
+        method = _extract_method(run, exp, args.method_key)
         if method is _MISSING or (args.methods and str(method) not in args.methods):
             continue
         runs.append(run)
@@ -198,9 +215,10 @@ def group_configs(runs: list, args, sweeps: list[Sweep], cache: HistoryCache) ->
         exp = run.config["exp"]
         key = run.config["config_key"]
         if key not in by_key:
+            method = _extract_method(run, exp, args.method_key)
             by_key[key] = Config(
                 env=exp["env_name"],
-                method=str(_get(exp, args.method_key)),
+                method=str(method),
                 config_key=key,
                 group=run.group or key,
                 hps={},
@@ -316,14 +334,19 @@ def plot(envs: list[str], selections: list[Selection], curve_of: dict, methods: 
     multi_metric = len(plot_metrics) > 1
     combined = len(envs) > 1
     if multi_metric:
-        ncols = len(plot_metrics)
-        nrows = len(envs)
         pairs = [(env, m) for env in envs for m in plot_metrics]
+        if getattr(args, "ncols", None):
+            ncols = args.ncols
+        elif len(envs) == 1:
+            ncols = 2 if len(plot_metrics) > 1 else 1
+        else:
+            ncols = len(plot_metrics)
+        nrows = math.ceil(len(pairs) / ncols)
     else:
-        ncols = min(len(envs), 3)
+        ncols = getattr(args, "ncols", None) or min(len(envs), 3)
         nrows = math.ceil(len(envs) / ncols)
         pairs = [(env, plot_metrics[0]) for env in envs]
-    fig, axes = plt.subplots(nrows, ncols, figsize=(5 * ncols, 3.6 * nrows), squeeze=False)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(6.5 * ncols, 4.8 * nrows), squeeze=False)
     for ax in axes.flat[len(pairs):]:
         ax.set_visible(False)
     for ax, (env, metric) in zip(axes.flat, pairs):
@@ -333,7 +356,7 @@ def plot(envs: list[str], selections: list[Selection], curve_of: dict, methods: 
                 grid, center, low, high = curve_of.get((config.config_key, metric)) or curve_of[config.config_key]
                 color = colors[selection.method]
                 label = selection.method
-                if (args.top_k > 1 or multi_metric) and config.hps:
+                if args.top_k > 1 and config.hps:
                     label += f" ({_hp_text(config.hps)})"
                 ax.plot(grid, center, color=color, linestyle=LINESTYLES[i % len(LINESTYLES)], label=label)
                 ci_low = np.maximum(low, 1e-12) if use_log_y else low
@@ -354,15 +377,24 @@ def plot(envs: list[str], selections: list[Selection], curve_of: dict, methods: 
                 Line2D([], [], color="grey", linestyle=LINESTYLES[i % len(LINESTYLES)], label=f"rank {i + 1}")
                 for i in range(args.top_k)
             ]
-        fig.legend(handles=handles, loc="lower center", ncol=min(len(handles), 6), frameon=False)
+        fig.legend(handles=handles, loc="lower center", ncol=min(len(handles), 6), frameon=True, fontsize="small")
         fig.tight_layout(rect=(0, 0.08, 1, 1))
     elif multi_metric:
         handles, labels = axes.flat[0].get_legend_handles_labels()
-        ncol = 1 if any(len(lbl) > 35 for lbl in labels) else min(len(handles), 3)
-        bottom = 0.04 * math.ceil(len(handles) / ncol) + 0.02
-        fig.suptitle(envs[0])
-        fig.legend(handles, labels, loc="lower center", ncol=ncol, frameon=False, fontsize="small")
-        fig.tight_layout(rect=(0, bottom, 1, 0.95))
+        ncol = min(len(handles), 4)
+        fig.suptitle(envs[0], fontsize=13, y=0.99)
+        fig.legend(
+            handles,
+            labels,
+            loc="lower center",
+            ncol=ncol,
+            frameon=True,
+            facecolor="white",
+            edgecolor="#cccccc",
+            fontsize="small",
+            bbox_to_anchor=(0.5, 0.01),
+        )
+        fig.tight_layout(rect=(0, 0.06, 1, 0.96))
     else:
         fig.tight_layout()
     paths = [stem + ".png", stem + ".pdf"]
@@ -522,6 +554,7 @@ def build_cli() -> argparse.ArgumentParser:
     )
     cli.add_argument("--threshold", type=float, default=5.0, help="%% below the best max return a config may be")
     cli.add_argument("--top-k", type=int, default=2, help="configs plotted per method")
+    cli.add_argument("--ncols", type=int, default=None, help="number of subplot columns (e.g. 2)")
     cli.add_argument("--smooth", type=float, default=curves.SMOOTH_FRAC * 100, help="smoothing window, %% of training")
     cli.add_argument("--metric", default=curves.RETURN_METRIC, help="W&B key of the return")
     cli.add_argument(
