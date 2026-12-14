@@ -1,7 +1,7 @@
 """Checks for Rate-Hovering: config validation, the plain-task defaults, tensor logging, the
 distance reward shapes, the distance-length curriculum, the step-response metrics, and the
-observation/action history, action latency with its warm-up hold, and action-rate penalty, and
-the sim-to-real randomisation: observation noise, wind, actuation scaling, setpoint bias and scale.
+observation/action history, action latency with its warm-up hold, action-rate penalty and
+privileged info, and the sim-to-real randomisation: observation noise, wind, actuation scaling, setpoint bias and scale.
 
 Run (conda env DragonFly, from CrazyPlayGround/):
     python -m pytest source/CrazyPlayGround/test/test_rate_hovering.py -v
@@ -462,6 +462,64 @@ def test_latency_randomised_per_episode():
             expected = torch.stack([zero if t <= delay[i] else A[t - delay[i]][i] for i in range(N)])
             torch.testing.assert_close(env._actions, expected)
             assert env._hold_cmd.tolist() == [t <= delay[i] for i in range(N)]
+    finally:
+        env.close()
+
+
+def test_privileged_info_off_by_default():
+    env = make_env()
+    try:
+        env.reset()
+        env.step(rand_cmd(env))
+        info = env.privileged_info()
+        assert info["pending_actions"].shape == (N, 0, 4)
+        assert not info["action_latency_steps"].any()
+        assert torch.all(info["thrust_scale"] == 1.0) and torch.all(info["torque_scale"] == 1.0)
+        assert not info["wind_force_w"].any() and not info["obs_noise_bias"].any()
+        lo, hi = env.cfg.motor_tau_range
+        assert ((info["motor_tau"] >= lo) & (info["motor_tau"] <= hi)).all()
+    finally:
+        env.close()
+
+
+def test_privileged_info_matches_episode_draws():
+    lo, hi = 1, 3
+    env = make_env(
+        action_latency_steps=lo, action_latency_max_steps=hi, add_noise=True, noise_bias_std=0.1,
+        wind_force_range=(0.01, 0.02), thrust_scale_range=(0.8, 1.2), torque_scale_range=(0.8, 1.2),
+    )
+    try:
+        env.reset()
+        env.episode_length_buf[:] = 0
+        info = env.privileged_info()
+        torch.testing.assert_close(info["action_latency_steps"], env.delay_steps)
+        torch.testing.assert_close(info["thrust_scale"], env.thrust_scale)
+        torch.testing.assert_close(info["torque_scale"], env.torque_scale)
+        torch.testing.assert_close(info["wind_force_w"], env.wind_force_world)
+        torch.testing.assert_close(info["obs_noise_bias"], env.obs_noise_bias)
+        assert info["pending_actions"].shape == (N, hi, 4) and torch.all(info["pending_actions"] == FILL)
+
+        delay = env.delay_steps.tolist()
+        A = [fill(env)]
+        previous = info["pending_actions"]
+        for t in range(1, 7):
+            A.append(rand_cmd(env))
+            env.step(A[t])
+            pending = env.privileged_info()["pending_actions"]
+            for i in range(N):
+                d = delay[i]
+                # the d newest commands, oldest first, right-aligned; before step 1 a slot is the fill
+                expected = [A[max(s, 0)][i] for s in range(t - d + 1, t + 1)]
+                torch.testing.assert_close(pending[i], torch.stack([A[0][i]] * (hi - d) + expected))
+                if t > d:  # past the hold: this step's controller input was the oldest pending one
+                    torch.testing.assert_close(env._actions[i], previous[i, hi - d])
+            previous = pending
+
+        tau_before = env.motor_tau.clone()
+        env.reset()
+        lo_tau, hi_tau = env.cfg.motor_tau_range
+        tau = env.privileged_info()["motor_tau"]
+        assert ((tau >= lo_tau) & (tau <= hi_tau)).all() and not torch.equal(tau, tau_before)
     finally:
         env.close()
 
