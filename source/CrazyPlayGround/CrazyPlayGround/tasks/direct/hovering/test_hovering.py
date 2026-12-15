@@ -3,7 +3,7 @@
 The learning robot must follow a moving ghost drone split 50/50 across envs:
 
 * **Physics (first 50 %)** – the ghost is a *real PhysX actor*.
-  A CascadePIDController (DroneModule) computes thrust and moment each
+  A CascadePIDController computes thrust and moment each
   substep; these are applied via ``set_external_force_and_torque`` exactly
   like the learning robot.  The ghost flies between waypoints under position
   control with true dynamics.
@@ -45,7 +45,7 @@ from isaaclab_assets import CRAZYFLIE_CFG
 from .att_hovering import QuadcopterEnv, QuadcopterEnvCfg
 from CrazyPlayGround.controllers import load_config
 
-# DroneModule – CascadePIDController for the physics ghost
+# CascadePIDController for the physics ghost
 from CrazyPlayGround.controllers.cascade_pid import CascadePIDController as GhostPIDController
 
 
