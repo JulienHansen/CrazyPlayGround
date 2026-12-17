@@ -75,6 +75,6 @@ python exec_vel.py --checkpoint logs/skrl/<dir>/<run>/checkpoints/best_agent.pt 
 
 ## Sim2real notes
 
-To measure the radio delay, step response and velocity noise of the real drone, see `execution/sim2real/README.md`.
+To measure the radio delay, step response and velocity noise of the real drone, see `sim2real/README.md`.
 
 <!-- known gaps, bodyrate control validation status -->

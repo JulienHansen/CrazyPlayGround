@@ -1,7 +1,7 @@
 """Checks for the tracking env's observation/action history, command latency and action-rate
 penalty (#53), its sim-to-real randomisation: observation noise, wind, thrust/torque scaling (#54),
-and its tracking metrics and trajectory clock (#56), in velocity (3-D action) and attitude (4-D action)
-mode, and the knobs-off defaults.
+its tracking metrics and trajectory clock (#56), and its distance-reward shapes (#69), in velocity
+(3-D action) and attitude (4-D action) mode, and the knobs-off defaults.
 
 Run (from CrazyPlayGround/, needs Isaac Sim and a GPU):
     python -m pytest source/CrazyPlayGround/test/test_tracking_env.py -v
@@ -10,6 +10,8 @@ Run (from CrazyPlayGround/, needs Isaac Sim and a GPU):
 from isaaclab.app import AppLauncher
 
 simulation_app = AppLauncher(headless=True).app
+
+import math  # noqa: E402
 
 import pytest  # noqa: E402
 import torch  # noqa: E402
@@ -91,12 +93,16 @@ def start(env):
         (AttTrackingEnvCfg, {"min_thrust_scale": 1.2}),
         (AttTrackingEnvCfg, {"max_thrust_scale": 0.9}),
         (AttTrackingEnvCfg, {"min_thrust_scale": 0.0}),
+        (VelTrackingEnvCfg, {"noise_std": -0.01}),
         (VelTrackingEnvCfg, {"noise_corr": 1.0}),
         (VelTrackingEnvCfg, {"noise_bias_std": -0.1}),
         (VelTrackingEnvCfg, {"wind_force_range": (-0.01, 0.02)}),
         (VelTrackingEnvCfg, {"wind_force_range": (0.03, 0.02)}),
         (VelTrackingEnvCfg, {"thrust_scale_range": (0.0, 1.2)}),
         (VelTrackingEnvCfg, {"torque_scale_range": (1.2, 1.1)}),
+        (VelTrackingEnvCfg, {"distance_reward_length": 0.0}),
+        (VelTrackingEnvCfg, {"distance_reward_shape": "multiexp", "distance_reward_scales": ()}),
+        (VelTrackingEnvCfg, {"distance_reward_shape": "multiexp", "distance_reward_scales": (1.0, 0.0)}),
     ],
 )
 def test_invalid_knobs_raise(cfg_cls, knobs):
@@ -246,6 +252,42 @@ def test_action_rate_penalises_commanded_action(cfg_cls):
         torch.testing.assert_close(
             env._episode_sums["action_rate"][0], scale * (c[0] - env._hover_cmd).square().sum() * env.step_dt
         )
+    finally:
+        env.close()
+
+
+def test_default_distance_reward_is_tanh_08():
+    """The defaults keep the reward of earlier runs: 1 - tanh(d / 0.8)."""
+    cfg = VelTrackingEnvCfg()
+    assert (cfg.distance_reward_shape, cfg.distance_reward_length) == ("tanh", 0.8)
+
+
+@pytest.mark.parametrize("shape", ["tanh", "exp", "multiexp"])
+@pytest.mark.parametrize("cfg_cls", MODES)
+def test_distance_reward_shapes(cfg_cls, shape):
+    length, scales = 0.2, (1.0, 0.5, 0.1)  # not the defaults, so a hard-coded 0.8 or default scales would fail
+    env = make_env(cfg_cls, distance_reward_shape=shape, distance_reward_length=length, distance_reward_scales=scales)
+    try:
+        start(env)
+        cfg = env.cfg
+        for _ in range(3):
+            before = env._episode_sums["distance_to_goal"].clone()
+            env.step(rand_cmd(env))
+            # recomputed from the sim state: no reset in between, and episode_step ticks before the reward
+            d = torch.linalg.norm(env._current_ref_w(env._robot._ALL_INDICES) - env._robot.data.root_pos_w, dim=1)
+            mapped = {
+                "tanh": 1.0 - torch.tanh(d / length),
+                "exp": torch.exp(-d / length),
+                "multiexp": torch.stack([torch.exp(-d / (length * s)) for s in scales]).mean(0),
+            }[shape]
+            torch.testing.assert_close(
+                env._episode_sums["distance_to_goal"] - before, mapped * cfg.pos_reward_scale * env.step_dt
+            )
+        # every shape is 1 on the reference and decreases with the distance
+        d = torch.tensor([0.0, 0.05, 0.2, 1.0], device=env.device)
+        r = env._distance_reward(d)
+        torch.testing.assert_close(r[0], torch.tensor(1.0, device=env.device))
+        assert torch.all(r[1:] < r[:-1])
     finally:
         env.close()
 
@@ -530,5 +572,38 @@ def test_reference_ignores_episode_length_buf():
         ref = env._current_ref_w(ids)
         env.episode_length_buf[:] = 0
         torch.testing.assert_close(env._current_ref_w(ids), ref)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("cfg_cls", MODES)
+def test_record_states_match_the_scored_error(cfg_cls):
+    env = make_env(cfg_cls, episode_length_s=0.1, record_states=True)
+    try:
+        start(env)
+        ids = env._robot._ALL_INDICES
+        T = int(env.max_episode_length) - 1  # steps until the time-out
+        for t in range(1, T + 1):
+            a = rand_cmd(env)
+            a[:, 0] = 3.0  # out of range: the commanded action is the clamped one
+            env.step(a)
+            s = env.extras["data_record"]
+            assert s["step"].tolist() == [t] * N
+            # the same distance the reward, the termination and the metrics use (slot t - 1)
+            torch.testing.assert_close(torch.linalg.norm(s["pos"] - s["ref"], dim=1), env._error[:, t - 1])
+            torch.testing.assert_close(s["action_cmd"], a.clamp(-1.0, 1.0))
+            if t < T:  # before the time-out reset moves the drones and redraws the DR knobs
+                torch.testing.assert_close(s["pos"] + env._terrain.env_origins, env._robot.data.root_pos_w)
+                torch.testing.assert_close(s["vel_w"], env._robot.data.root_lin_vel_w)
+                for key, attr in (("delay_steps", "delay_steps"), ("wind_force_w", "wind_force_world"),
+                                  ("thrust_scale", "thrust_scale"), ("torque_scale", "torque_scale")):
+                    torch.testing.assert_close(s[key], getattr(env, attr))  # this episode's draws
+    finally:
+        env.close()
+    env = make_env(VelTrackingEnvCfg)  # off by default: nothing extra
+    try:
+        start(env)
+        env.step(hover(env))
+        assert "data_record" not in env.extras
     finally:
         env.close()

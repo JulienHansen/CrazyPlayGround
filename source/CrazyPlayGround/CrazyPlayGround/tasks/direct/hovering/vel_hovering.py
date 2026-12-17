@@ -33,6 +33,11 @@ Distance reward shape: ``"tanh"`` (default, almost flat near the goal) or ``"exp
 exponential that is steeper near the goal, or ``"multiexp"``, the mean of several exponentials
 (coarse pull from afar plus a fine peak near the goal).
 
+Distance curriculum (``distance_reward_curriculum_ratio > 0``): the length L decays
+exponentially from ``distance_reward_length`` to ``distance_reward_length_min`` over
+``distance_reward_curriculum_ratio * total_steps`` policy steps, then stays at the minimum.
+Smooth, so the critic tracks the reward as it tightens.
+
 Metrics: each episode is scored as a step response from spawn to goal (``step_response.py``),
 independent of the reward, logged under ``Metrics/*`` and given per episode in
 ``extras["step_metrics"]`` for ``scripts/skrl/play.py --eval_csv``.
@@ -150,6 +155,9 @@ class QuadcopterEnvCfg(DirectRLEnvCfg):
     # scale x the controller output (battery sag, worn props, build differences).
     thrust_scale_range: tuple[float, float] = (1.0, 1.0)
     torque_scale_range: tuple[float, float] = (1.0, 1.0)
+    # motor time constant [s] of the firmware motor chain, drawn uniformly per episode;
+    # (0.072, 0.072) fixes it (e.g. for evaluation)
+    motor_tau_range: tuple[float, float] = (0.055, 0.090)
     # distance-to-goal reward shape; all are 1 at the goal, so the term's weight keeps its meaning:
     # "tanh" = 1 - tanh(d / L), almost flat near the goal (94 % of max at 5 cm with L = 0.8);
     # "exp"  = exp(-d / L), steeper near the goal (slope 1 / L at d = 0)
@@ -157,6 +165,10 @@ class QuadcopterEnvCfg(DirectRLEnvCfg):
     distance_reward_shape: str = "tanh"
     distance_reward_length: float = 0.8  # L in metres, shared by all shapes
     distance_reward_scales: tuple[float, ...] = (1.0, 0.1)  # "multiexp" only: multipliers of the length
+    # curriculum on L: ratio in [0.0, 1.0] of total training steps (e.g. 0.5 = 50% of total steps); 0 = L fixed
+    distance_reward_curriculum_ratio: float = 0.0
+    distance_reward_length_min: float = 0.1  # final L in metres; only used with the curriculum on
+    total_steps: int = 0  # total training steps per env, injected by train.py or cfg
 
 
 def check_cfg(cfg: QuadcopterEnvCfg):
@@ -164,6 +176,7 @@ def check_cfg(cfg: QuadcopterEnvCfg):
     wind_lo, wind_hi = cfg.wind_force_range
     thrust_lo, thrust_hi = cfg.thrust_scale_range
     torque_lo, torque_hi = cfg.torque_scale_range
+    tau_lo, tau_hi = cfg.motor_tau_range
     checks = [
         (cfg.obs_input_hist >= 1, f"obs_input_hist must be >= 1, got {cfg.obs_input_hist}"),
         (cfg.action_input_hist >= 0, f"action_input_hist must be >= 0, got {cfg.action_input_hist}"),
@@ -178,6 +191,7 @@ def check_cfg(cfg: QuadcopterEnvCfg):
         (0.0 <= wind_lo <= wind_hi, f"wind_force_range must satisfy 0 <= min <= max, got {cfg.wind_force_range}"),
         (0.0 < thrust_lo <= thrust_hi, f"thrust_scale_range must satisfy 0 < min <= max, got {cfg.thrust_scale_range}"),
         (0.0 < torque_lo <= torque_hi, f"torque_scale_range must satisfy 0 < min <= max, got {cfg.torque_scale_range}"),
+        (0.0 <= tau_lo <= tau_hi, f"motor_tau_range must satisfy 0 <= min <= max, got {cfg.motor_tau_range}"),
         (
             cfg.distance_reward_shape in ("tanh", "exp", "multiexp"),
             f"distance_reward_shape must be 'tanh', 'exp' or 'multiexp', got {cfg.distance_reward_shape!r}",
@@ -186,6 +200,20 @@ def check_cfg(cfg: QuadcopterEnvCfg):
         (
             len(cfg.distance_reward_scales) > 0 and all(s > 0.0 for s in cfg.distance_reward_scales),
             f"distance_reward_scales must be non-empty and all > 0, got {cfg.distance_reward_scales}",
+        ),
+        (
+            0.0 <= cfg.distance_reward_curriculum_ratio <= 1.0,
+            f"distance_reward_curriculum_ratio must be in [0.0, 1.0], got {cfg.distance_reward_curriculum_ratio}",
+        ),
+        (
+            cfg.distance_reward_curriculum_ratio == 0.0 or cfg.total_steps > 0,
+            f"distance_reward_curriculum_ratio > 0 requires total_steps > 0, got {cfg.total_steps}",
+        ),
+        (
+            not cfg.distance_reward_curriculum_ratio
+            or 0.0 < cfg.distance_reward_length_min <= cfg.distance_reward_length,
+            f"distance_reward_length_min must be in (0, distance_reward_length={cfg.distance_reward_length}], "
+            f"got {cfg.distance_reward_length_min}",
         ),
     ]
     for ok, msg in checks:
@@ -374,12 +402,12 @@ class QuadcopterEnv(DirectRLEnv):
         distance_to_goal = torch.linalg.norm(self._desired_pos_w - self._robot.data.root_pos_w, dim=1)
         distance_to_goal_mapped = self._distance_reward(distance_to_goal)
         # on the *commanded* actions: the delayed ones the controller gets would credit each change d steps late
-        action_rate = torch.sum(torch.square(self.cmd_history[:, -1] - self.cmd_history[:, -2]), dim=1)
+        action_rate_sq = torch.sum(torch.square(self.cmd_history[:, -1] - self.cmd_history[:, -2]), dim=1)
         rewards = {
             "lin_vel": lin_vel * self.cfg.lin_vel_reward_scale * self.step_dt,
             "ang_vel": ang_vel * self.cfg.ang_vel_reward_scale * self.step_dt,
             "distance_to_goal": distance_to_goal_mapped * self.cfg.distance_to_goal_reward_scale * self.step_dt,
-            "action_rate": action_rate * self.cfg.action_rate_reward_scale * self.step_dt,
+            "action_rate": action_rate_sq * self.cfg.action_rate_reward_scale * self.step_dt,
         }
         reward = torch.sum(torch.stack(list(rewards.values())), dim=0)
         for key, value in rewards.items():
@@ -391,12 +419,26 @@ class QuadcopterEnv(DirectRLEnv):
 
     def _distance_reward(self, distance: torch.Tensor) -> torch.Tensor:
         """Distance-to-goal reward in [0, 1], 1 at the goal; shape set by distance_reward_shape."""
+        length = self._distance_reward_length()
         if self.cfg.distance_reward_shape == "exp":
-            return torch.exp(-distance / self.cfg.distance_reward_length)
+            return torch.exp(-distance / length)
         if self.cfg.distance_reward_shape == "multiexp":
             scales = torch.tensor(self.cfg.distance_reward_scales, device=distance.device)
-            return torch.exp(-distance[:, None] / (self.cfg.distance_reward_length * scales)).mean(1)
-        return 1 - torch.tanh(distance / self.cfg.distance_reward_length)
+            return torch.exp(-distance[:, None] / (length * scales)).mean(1)
+        return 1 - torch.tanh(distance / length)
+
+    def _distance_reward_length(self) -> float:
+        """Current L: distance_reward_length decayed exponentially to distance_reward_length_min over
+        the curriculum duration (distance_reward_curriculum_ratio * total_steps), then held; fixed when off."""
+        cfg = self.cfg
+        if cfg.distance_reward_curriculum_ratio <= 0.0 or cfg.total_steps <= 0:
+            return cfg.distance_reward_length
+        curriculum_duration_steps = int(round(cfg.distance_reward_curriculum_ratio * cfg.total_steps))
+        if curriculum_duration_steps <= 0:
+            return cfg.distance_reward_length
+        # shortcut: common_step_counter restarts at 0 on --checkpoint resume and in play, so the schedule does too
+        progress = min(self.common_step_counter / curriculum_duration_steps, 1.0)
+        return cfg.distance_reward_length * (cfg.distance_reward_length_min / cfg.distance_reward_length) ** progress
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self.max_episode_length - 1
@@ -422,6 +464,11 @@ class QuadcopterEnv(DirectRLEnv):
         extras["Episode_Termination/died"] = torch.count_nonzero(self.reset_terminated[env_ids])
         extras["Episode_Termination/time_out"] = torch.count_nonzero(self.reset_time_outs[env_ids])
         extras["Metrics/final_distance_to_goal"] = final_distance_to_goal
+        extras["Curriculum/distance_reward_length"] = torch.tensor(self._distance_reward_length())
+        if self.cfg.distance_reward_curriculum_ratio > 0.0 and self.cfg.total_steps > 0:
+            curriculum_duration_steps = int(round(self.cfg.distance_reward_curriculum_ratio * self.cfg.total_steps))
+            if curriculum_duration_steps > 0:
+                extras["Curriculum/progress"] = torch.tensor(min(self.common_step_counter / curriculum_duration_steps, 1.0))
         self.extras["log"].update(extras)
         self._log_step_response(env_ids)
 
@@ -466,6 +513,7 @@ class QuadcopterEnv(DirectRLEnv):
         # actuation scales (uniform_(1, 1) gives exactly 1, so the defaults need no branch)
         self.thrust_scale[env_ids] = torch.empty(n, device=dev).uniform_(*self.cfg.thrust_scale_range)
         self.torque_scale[env_ids] = torch.empty(n, device=dev).uniform_(*self.cfg.torque_scale_range)
+        self._ctrl.set_motor_tau(torch.empty(n, device=dev).uniform_(*self.cfg.motor_tau_range), env_ids)
         self.obs_window_fresh[env_ids] = True
 
     def _log_step_response(self, env_ids: torch.Tensor):
