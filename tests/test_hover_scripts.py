@@ -133,6 +133,7 @@ def load_script(name, monkeypatch):
     mod = importlib.import_module(name)
     fast_time = types.SimpleNamespace(time=time.time, perf_counter=time.perf_counter, sleep=lambda s: None)
     monkeypatch.setattr(mod, "time", fast_time)
+    monkeypatch.setattr(sys.modules["common.utils"], "time", fast_time)  # the takeoff wait
     monkeypatch.setattr(LogConfig, "start", lambda logconf: logconf.fake_cf.fire(logconf))
     return mod
 
@@ -283,10 +284,33 @@ def test_exec_rate_thrust_mapping_is_measured_hover_and_uncapped_full_thrust(tmp
     """The policy's hover action gives the measured hover thrust, and +1 is always cflib's 100 %."""
     mod = load_script("exec_rate", monkeypatch)
     controller, _, _, _ = fly(mod, tmp_path, steps=2)
-    hover_action = 2 * controller._hover_norm - 1          # ~ -0.23, as in rate_hovering.py
+    hover_action = 2 * controller._hover_norm - 1          # ~ -0.03 with the 0.5-1.53 range of rate_hovering.py
     assert controller._thrust_pct_from_action(hover_action) == pytest.approx(mod.HOVER_THRUST_PCT) == 77.0
     assert controller._thrust_pct_from_action(1.0) == 100.0
     assert controller._thrust_pct_from_action(-1.0) == pytest.approx(25.0)   # --min-thrust-pct default
+
+
+def test_exec_rate_stop_during_takeoff_lands_and_never_flies_the_policy(tmp_path, monkeypatch):
+    """Ctrl+C during the high-level takeoff: stop() lands, and nothing overrides that land."""
+    mod = load_script("exec_rate", monkeypatch)
+    cf = FakeCf(50)
+    mod.Crazyflie = lambda **kwargs: cf
+    run_args = argparse.Namespace(record_path=None, record_every=1, log_every=1)
+    controller = mod.CrazyflieController(uri="fake", agent=FakeAgent(4), run_args=run_args,
+                                         initial_target=[0.0, 0.0, 1.0])
+
+    def sleep_then_stop(duration_s):  # Ctrl+C from the main thread, once the takeoff was sent
+        if controller.running and cf.calls_to("takeoff"):
+            controller.stop()
+
+    monkeypatch.setattr(sys.modules["common.utils"], "time",
+                        types.SimpleNamespace(time=time.time, perf_counter=time.perf_counter, sleep=sleep_then_stop))
+    controller._connected("fake")
+    assert cf.loop_done.wait(timeout=30), "stop() did not land"
+    names = [name for name, _ in cf.sent]
+    assert cf.calls_to("land") == [(0.0, 2.0)], "the flight lands exactly once"
+    assert "send_setpoint_manual" not in names[names.index("land"):], names
+    assert cf.calls_to("send_stop_setpoint") == [], "a motor cut in flight drops the drone"
 
 
 @pytest.mark.parametrize("name", list(PID_SCRIPTS))

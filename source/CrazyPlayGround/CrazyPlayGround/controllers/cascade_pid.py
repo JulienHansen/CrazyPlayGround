@@ -493,7 +493,8 @@ class CascadePIDController:
             att_des[..., 2:3] = ctx["yaw_sp"]
             self._att_sp = att_des
         if ctx["thrust_cmd"] is not None:
-            self._thrust_cmd = _as_tensor(ctx["thrust_cmd"], self.device, torch.float32).view(-1, 1)
+            thrust_cmd = _as_tensor(ctx["thrust_cmd"], self.device, torch.float32).view(-1, 1)
+            self._thrust_cmd = thrust_cmd.clamp(0.0, self.thrust_max_cmd)
         self._update_rate_from_attitude(ctx["att_actual"])
 
     def _cmd_body_rate(self, **ctx) -> None:
@@ -504,7 +505,8 @@ class CascadePIDController:
                 _as_tensor(ctx["target_body_rates"], self.device, ctx["ang_vel"].dtype), ctx["ang_vel"]
             )
         if ctx["thrust_cmd"] is not None:
-            self._thrust_cmd = _as_tensor(ctx["thrust_cmd"], self.device, torch.float32).view(-1, 1)
+            thrust_cmd = _as_tensor(ctx["thrust_cmd"], self.device, torch.float32).view(-1, 1)
+            self._thrust_cmd = thrust_cmd.clamp(0.0, self.thrust_max_cmd)
 
     def _update_rate_from_attitude(self, att_actual: torch.Tensor) -> None:
         att_error     = _wrap_angle_rad(self._att_sp - att_actual)

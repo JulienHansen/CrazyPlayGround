@@ -20,7 +20,8 @@ from cflib.crazyflie.log import LogConfig
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.flight_recorder import CrazyflieStateBase
 from common.utils import (emergency_land, land_once, quat_apply, quat_inv, wait_until,
-                          add_run_args, positive_int, nonnegative_int, resolve_obs_hist)
+                          add_run_args, positive_int, nonnegative_int, resolve_obs_hist,
+                          takeoff_unless_landing, wait_while_flight_continues)
 
 # skrl imports
 from skrl.models.torch import Model, GaussianMixin
@@ -43,8 +44,21 @@ POS_VARIANCE_THRESHOLD = 0.5   # kalman position variance [m²] above which trac
 BASE_OBS_DIM = 18  # lin_vel_b(3), desired_pos_b(3), rotmat(9), ang_vel_b(3), as rate_hovering.py
 ACTION_DIM = 4     # roll/pitch/yaw rate, thrust; each in [-1, 1]
 
-# ── Thrust mapping (cflib percent: PWM = 10001 + pct * 499.99) ───────────────
+# ── Thrust mapping (cflib percent, see CFLIB_THRUST_MIN/MAX) ───────────────────
 HOVER_THRUST_PCT = 77.0  # measured: steady hover (vz ~ 0, ~50000 PWM) of the 2026-11-23 rate_dr_01 flights
+# Thrust action range, as fractions of hover thrust: must match rate_hovering.py QuadcopterEnvCfg.
+MIN_THRUST_SCALE = 0.5
+MAX_THRUST_SCALE = 1.53  # +1 = cflib's 100 % = 60000 PWM: (60000 / 48500 hover PWM)² ≈ 1.53 (thrust ∝ PWM²)
+
+# ── Control loop ─────────────────────────────────────────────────────────────
+CONTROL_INTERVAL_S = 0.01  # 100 Hz control loop
+SPIN_MARGIN_S = 0.002      # sleep to 2 ms before each deadline, busy-wait the rest (see wait_until)
+MAX_BODY_RATE_DEG_S = 180.0  # must match the sim: action[:3] * pi rad/s = action[:3] * 180 deg/s
+
+# ── Takeoff (high-level commander) ───────────────────────────────────────────
+TAKEOFF_HEIGHT_M = 0.5
+TAKEOFF_DURATION_S = 3.0
+STABILIZE_PAUSE_S = 1.0    # hover after the takeoff before the policy takes over
 
 # ── Controllers ──────────────────────────────────────────────────────────────
 # rl:  the policy outputs body rates + thrust, tracked by the firmware rate PID.
@@ -54,14 +68,15 @@ HOVER_THRUST_PCT = 77.0  # measured: steady hover (vz ~ 0, ~50000 PWM) of the 20
 # Raw IMU, recorded for analysis: the policy's ang_vel is the gyro of this same block.
 IMU_VARS = ["gyro.x", "gyro.y", "gyro.z", "acc.x", "acc.y", "acc.z"]  # deg/s, g
 FW_CMD_VARS = ["controller.rollRate", "controller.pitchRate", "controller.yawRate", "controller.cmd_thrust"]
-FW_PARAMS = ["stabilizer.controller"] + \
-            [f"pid_rate.{axis}_k{term}" for axis in ("roll", "pitch", "yaw") for term in "pid"]  # tracks our rates in rl
-PID_PARAMS = [f"posCtlPid.{axis}K{term}" for axis in "xyz" for term in "pi"] + \
-             ["posCtlPid.xyVelMax", "posCtlPid.zVelMax"]
+FW_PARAMS = (["stabilizer.controller"]
+             + [f"pid_rate.{axis}_k{term}" for axis in ("roll", "pitch", "yaw") for term in "pid"])  # tracks our rates in rl
+PID_PARAMS = ([f"posCtlPid.{axis}K{term}" for axis in "xyz" for term in "pi"]
+              + ["posCtlPid.xyVelMax", "posCtlPid.zVelMax"])
 EXTRA_FIELDS = ["gyro_x", "gyro_y", "gyro_z", "acc_x", "acc_y", "acc_z", "vbat",
                 "var_px", "var_py", "var_pz", "dt_infer_ms", "dt_send_ms", "slept_ms", "overran"]
                 
-# cflib.Commander.send_setpoint_manual sends thrust = 10001 + pct * (60000 - 10001) / 100.
+# Raw max PWM is 65535, but the thrust setpoint is limited to 60000 to leave margin for differential thrust (roll/pitch/yaw corrections).
+# cflib Commander.send_setpoint_manual: thrust = 10001 + pct * (60000 - 10001) / 100.
 CFLIB_THRUST_MIN, CFLIB_THRUST_MAX = 10001.0, 60000.0
 
 
@@ -115,8 +130,8 @@ class CrazyflieController(CrazyflieStateBase):
         agent: PPO,
         run_args,
         initial_target=None,
-        min_thrust_scale: float = 0.5,
-        max_thrust_scale: float = 1.8,
+        min_thrust_scale: float = MIN_THRUST_SCALE,
+        max_thrust_scale: float = MAX_THRUST_SCALE,
         hover_thrust_pct: float = HOVER_THRUST_PCT,
         min_thrust_pct: float = 25.0,
         obs_input_hist: int = 1,
@@ -263,15 +278,6 @@ class CrazyflieController(CrazyflieStateBase):
 
     def control_loop(self):
         """Main control loop: high-level-commander takeoff, then NN body-rate control."""
-        INTERVAL = 0.01  # 100 Hz control loop
-        SPIN_MARGIN = 0.002  # sleep to 2 ms before each deadline, busy-wait the rest (see wait_until)
-        # Must match the sim: action[:3] * pi rad/s = action[:3] * 180 deg/s.
-        MAX_BODY_RATE_DEG = 180.0
-
-        TAKEOFF_HEIGHT   = 0.5
-        TAKEOFF_DURATION = 3.0
-        STABILIZE_PAUSE  = 1.0
-
         self._read_firmware_params()
         self.recorder.start()
 
@@ -305,9 +311,11 @@ class CrazyflieController(CrazyflieStateBase):
         # base, so takeoff does not depend on hover_thrust_pct (a thrust ramp up to hover thrust
         # cannot climb). The stabMode params above only affect low-level RPYT setpoints, so the
         # first send_setpoint_manual in Phase 2 takes over from the HLC in rate mode.
-        logger.info(f"Takeoff to {TAKEOFF_HEIGHT} m ...")
-        self.cf.high_level_commander.takeoff(TAKEOFF_HEIGHT, TAKEOFF_DURATION)
-        time.sleep(TAKEOFF_DURATION + STABILIZE_PAUSE)
+        logger.info(f"Takeoff to {TAKEOFF_HEIGHT_M} m ...")
+        if not takeoff_unless_landing(self, TAKEOFF_HEIGHT_M, TAKEOFF_DURATION_S):
+            return
+        if not wait_while_flight_continues(self, TAKEOFF_DURATION_S + STABILIZE_PAUSE_S):
+            return
         logger.info(f"Takeoff complete. Current pos: {self.current_pos}")
 
         # Initialize target
@@ -364,7 +372,7 @@ class CrazyflieController(CrazyflieStateBase):
                 logger.warning("No observation received, holding hover thrust...")
                 self.cf.commander.send_setpoint_manual(0, 0, 0, self.hover_thrust_pct, True)
                 step += 1
-                deadline, _, _ = wait_until(deadline + INTERVAL, SPIN_MARGIN)
+                deadline, _, _ = wait_until(deadline + CONTROL_INTERVAL_S, SPIN_MARGIN_S)
                 continue
 
             t_infer = time.perf_counter()
@@ -388,10 +396,10 @@ class CrazyflieController(CrazyflieStateBase):
                 # Firmware's rates + thrust (one log period old), comparable to the rl cmd columns
                 cmd = self._fw_rate_cmd()
             else:
-                # Body rates: [-1, 1] -> [-MAX_BODY_RATE_DEG, MAX_BODY_RATE_DEG] deg/s.
-                roll_rate  = action[0].item() * MAX_BODY_RATE_DEG
-                pitch_rate = action[1].item() * MAX_BODY_RATE_DEG
-                yaw_rate   = action[2].item() * MAX_BODY_RATE_DEG
+                # Body rates: [-1, 1] -> [-MAX_BODY_RATE_DEG_S, MAX_BODY_RATE_DEG_S] deg/s.
+                roll_rate  = action[0].item() * MAX_BODY_RATE_DEG_S
+                pitch_rate = action[1].item() * MAX_BODY_RATE_DEG_S
+                yaw_rate   = action[2].item() * MAX_BODY_RATE_DEG_S
 
                 # Thrust: piecewise-linear, anchored so the policy's hover action (a[3] ≈ -0.23) gives hover_thrust_pct
                 thrust_pct = self._thrust_pct_from_action(action[3].item())
@@ -401,7 +409,7 @@ class CrazyflieController(CrazyflieStateBase):
                 cmd = [roll_rate, pitch_rate, yaw_rate, thrust_pct]
             t_sent = time.perf_counter()
 
-            deadline, slept_ms, overran = wait_until(deadline + INTERVAL, SPIN_MARGIN)
+            deadline, slept_ms, overran = wait_until(deadline + CONTROL_INTERVAL_S, SPIN_MARGIN_S)
 
             with self.lock:
                 telemetry = self.current_imu + [self.vbat]
@@ -512,9 +520,9 @@ def main():
     parser.add_argument("--checkpoint", type=str, default=None,
                         help="Path to the policy checkpoint; required with --controller rl (the default)")
     parser.add_argument("--uri", type=str, default="radio://0/80/2M/E7E7E7E7E8")
-    parser.add_argument("--min-thrust-scale", type=float, default=0.5,
+    parser.add_argument("--min-thrust-scale", type=float, default=MIN_THRUST_SCALE,
                         help="Lower bound of thrust action, as fraction of hover weight.")
-    parser.add_argument("--max-thrust-scale", type=float, default=1.8,
+    parser.add_argument("--max-thrust-scale", type=float, default=MAX_THRUST_SCALE,
                         help="Upper bound of thrust action, as fraction of hover weight.")
     parser.add_argument("--target", type=float, nargs=3, default=None,
                         help="Initial target [x, y, z] in world frame. If not set, hovers above takeoff pos.")
