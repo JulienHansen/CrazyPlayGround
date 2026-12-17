@@ -56,9 +56,7 @@ class QuadcopterEnvCfg(DirectRLEnvCfg):
 
     max_body_rate = math.pi  # rad/s (~180 deg/s) max angular rate per axis
     min_thrust_scale = 0.5   # fraction of hover thrust
-    # Raw max PWM is 65535, but the thrust setpoint is limited to 60000 to leave margin for differential thrust (roll/pitch/yaw corrections).
-    # +1 = the thrust at 60000 PWM: (60000 / 48500 hover PWM)² ≈ 1.53 · mg (thrust ∝ PWM²). Same in exec_rate.py.
-    max_thrust_scale = 1.53  # fraction of hover thrust 
+    max_thrust_scale = 1.8   # fraction of hover thrust
 
     ui_window_class_type = QuadcopterEnvWindow
 

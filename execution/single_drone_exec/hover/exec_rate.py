@@ -48,7 +48,7 @@ ACTION_DIM = 4     # roll/pitch/yaw rate, thrust; each in [-1, 1]
 HOVER_THRUST_PCT = 77.0  # measured: steady hover (vz ~ 0, ~50000 PWM) of the 2026-11-23 rate_dr_01 flights
 # Thrust action range, as fractions of hover thrust: must match rate_hovering.py QuadcopterEnvCfg.
 MIN_THRUST_SCALE = 0.5
-MAX_THRUST_SCALE = 1.53  # +1 = cflib's 100 % = 60000 PWM: (60000 / 48500 hover PWM)² ≈ 1.53 (thrust ∝ PWM²)
+MAX_THRUST_SCALE = 1.8  # +1 = 1.8 · hover thrust, as in rate_hovering.py
 
 # ── Control loop ─────────────────────────────────────────────────────────────
 CONTROL_INTERVAL_S = 0.01  # 100 Hz control loop

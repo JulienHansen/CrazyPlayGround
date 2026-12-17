@@ -9,6 +9,7 @@ do not slow the tests down; `wait_until` keeps real time.
 """
 
 import argparse
+import ast
 import hashlib
 import importlib
 import importlib.util
@@ -579,3 +580,27 @@ def test_cli_pid_needs_no_checkpoint_and_rejects_one(name, monkeypatch):
         with pytest.raises(SystemExit):
             mod.main()
     assert len(seen) == 1
+
+
+def _class_attribute(path, class_name, attribute):
+    for node in ast.walk(ast.parse(open(path).read())):
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            for statement in node.body:
+                if isinstance(statement, ast.Assign) and statement.targets[0].id == attribute:
+                    return ast.literal_eval(statement.value)
+    raise LookupError(f"{class_name}.{attribute} not in {path}")
+
+
+def _module_constant(path, name):
+    for statement in ast.parse(open(path).read()).body:
+        if isinstance(statement, ast.Assign) and getattr(statement.targets[0], "id", None) == name:
+            return ast.literal_eval(statement.value)
+    raise LookupError(f"{name} not in {path}")
+
+
+def test_exec_rate_thrust_range_matches_the_sim():
+    """exec_rate.py maps the action over the range the policy was trained on."""
+    sim = os.path.join(HERE, "..", "source", "CrazyPlayGround", "CrazyPlayGround", "tasks", "direct", "hovering", "rate_hovering.py")
+    deploy = os.path.join(HERE, "..", "execution", "single_drone_exec", "hover", "exec_rate.py")
+    for sim_name, deploy_name in (("min_thrust_scale", "MIN_THRUST_SCALE"), ("max_thrust_scale", "MAX_THRUST_SCALE")):
+        assert _module_constant(deploy, deploy_name) == _class_attribute(sim, "QuadcopterEnvCfg", sim_name)

@@ -146,7 +146,5 @@ controllers:
     thrust_base:    30000.0   # Hover throttle estimate [PWM]
     thrust_min:     20000.0   # Minimum throttle [PWM]
     thrust_cmd_max: 65535.0   # Full-scale throttle [PWM]
-    # Raw max PWM is 65535, but the thrust setpoint is limited to 60000 to leave margin for differential thrust (roll/pitch/yaw corrections).
-    thrust_max:     60000.0   # Thrust setpoint cap [PWM], as cflib's send_setpoint_manual 100 %
     vel_thrust_scale: 1000.0  # (m/s²) → PWM conversion
 
