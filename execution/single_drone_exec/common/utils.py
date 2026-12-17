@@ -134,7 +134,7 @@ class Fence:
 # The tracking trajectory spans x ±1.5, y ±0.53, z 1.0 m.
 ARENA_MIN_X_M, ARENA_MAX_X_M = -2.0, 2.0
 ARENA_MIN_Y_M, ARENA_MAX_Y_M = -1.0, 1.0
-ARENA_MIN_HEIGHT_M, ARENA_MAX_HEIGHT_M = 0.3, 1.8
+ARENA_MIN_HEIGHT_M, ARENA_MAX_HEIGHT_M = 0.2, 1.8
 ARENA_FENCE = Fence(lo=(ARENA_MIN_X_M, ARENA_MIN_Y_M, ARENA_MIN_HEIGHT_M),
                     hi=(ARENA_MAX_X_M, ARENA_MAX_Y_M, ARENA_MAX_HEIGHT_M))
 
