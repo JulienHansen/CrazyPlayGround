@@ -17,6 +17,7 @@ and experiment results are centralised in one W&B team, `crazyplayground`.
 |---|---|
 | `source/CrazyPlayGround/CrazyPlayGround/tasks/direct/<task>/` | Environments. `__init__.py` registers the gym IDs; `agents/*.yaml` holds per-trainer hyperparameters |
 | `source/CrazyPlayGround/CrazyPlayGround/controllers/` | Cascaded PID (`cascade_pid.py`, gains in `crazyflie.yaml`) that turns policy setpoints into thrust and moments |
+| `source/CrazyPlayGround/CrazyPlayGround/sensors/` | Pure-torch measurement models for policy observations: `lighthouse.py` (delay, AR(1) noise and per-episode bias of the Lighthouse state estimate and gyro, calibrated on real flights) |
 | `source/CrazyPlayGround/CrazyPlayGround/wandb_tb_patch.py` | Forwards skrl's TensorBoard scalars to W&B; imported by the package |
 | `scripts/<trainer>/train.py`, `play.py` | Isaac Lab entry points; skrl is the trainer the team uses |
 | `execution/` | Deployment on real Crazyflies over radio (cflib); see **Real hardware** |
