@@ -23,11 +23,12 @@ def circle(steps, radius=RADIUS, phase=0.0, start=1):
     return np.stack([radius * np.cos(ang), radius * np.sin(ang), np.full(steps, 1.5)], axis=-1)
 
 
-def write_run(path, offsets, crash_at=None, radius=RADIUS, phases=None):
+def write_run(path, offsets, crash_at=None, radius=RADIUS, phases=None, max_episode_length=None, dt=DT):
     """A play.py --eval_csv file where episode n flies the circle shifted by offsets[n] (m, world).
 
     crash_at: {episode: steps} for episodes that die early. phases: per-episode reference phase
-    (each episode its own reference, as with random yaw/phase ranges)."""
+    (each episode its own reference, as with random yaw/phase ranges). max_episode_length: written
+    in the footer as play.py does; None leaves it out, as in files written before it was added."""
     n = len(offsets)
     phases = phases if phases is not None else [0.0] * n
     ref = np.stack([circle(T, radius, p) for p in phases])
@@ -45,9 +46,11 @@ def write_run(path, offsets, crash_at=None, radius=RADIUS, phases=None):
     for k, a in enumerate(("vx", "vy", "vz")):
         columns[f"action_{a}"] = (vel_w[..., k] / 3.0).reshape(-1)[rows]
         columns[a] = vel_w[..., k].reshape(-1)[rows]
-    footer = {"source": "sim", "task": "Vel-Tracking", "checkpoint": "x.pt", "dt": repr(DT),
+    footer = {"source": "sim", "task": "Vel-Tracking", "checkpoint": "x.pt", "dt": repr(dt),
               "env_cfg": json.dumps({"max_velocity": 3.0, "reset_thres": 0.8, "control_mode": "velocity"}),
               "died": json.dumps(died.tolist())}
+    if max_episode_length is not None:
+        footer["max_episode_length"] = str(max_episode_length)
     pq.write_table(pa.table(columns).replace_schema_metadata(footer), path)
     return str(path)
 
@@ -161,3 +164,43 @@ def test_metadata_comes_from_the_env_config(tmp_path):
     assert run["pos"].shape == (1, 100, 3) and run["setpoint"].shape == (1, 100, 3)  # rows back to (N, T, 3)
     assert run["length"].tolist() == [100] and run["rmse"][0] == pytest.approx(0.0, abs=1e-6)
     np.testing.assert_allclose(run["ref"][0], circle(100), atol=1e-6)
+
+
+def test_arrays_are_sized_from_the_episode_length_in_the_footer(tmp_path):
+    """Every episode crashed early: the arrays still span the whole episode, not the longest crash."""
+    run = pte.load_run(write_run(tmp_path / "f.parquet", [[0.0, 0.0, 0.0]] * 2, crash_at={0: 40, 1: 60},
+                                 max_episode_length=T + 1))
+    assert run["pos"].shape == (2, T + 1, 3) and run["setpoint"].shape == (2, T + 1, 3)
+    assert run["length"].tolist() == [40, 60]
+
+
+def test_episode_length_falls_back_to_the_env_config():
+    cfg, slot = {"episode_length_s": 3.0}, np.arange(50)
+    assert pte.episode_steps({"dt": repr(DT)}, cfg, slot) == 300  # ceil(3.0 / 0.01), despite float error
+    assert pte.episode_steps({"dt": repr(DT)}, {}, slot) == 50  # nothing else: the longest episode
+
+
+def test_a_file_where_every_episode_crashed_pools_with_a_full_one(tmp_path):
+    """Same config, a fragile file (all crashed before the time-out) and a robust one, under one label.
+    Old files (no footer key) are padded; new ones already have the same width."""
+    for new in (False, True):
+        steps = T if new else None
+        robust = write_run(tmp_path / f"robust{new}.parquet", [[0.0, 0.0, 0.1]] * 2, max_episode_length=steps)
+        fragile = write_run(tmp_path / f"fragile{new}.parquet", [[0.0, 0.0, -0.2]] * 2, crash_at={0: 80, 1: 120},
+                            max_episode_length=steps)
+        runs = [pte.load_run(fragile, "cfg"), pte.load_run(robust, "cfg")]  # the short one first
+        alone = [r["rmse"].copy() for r in runs]
+        g = pte.group_by_label(runs)["cfg"]
+        assert g["pos"].shape == (4, T, 3) and g["setpoint"].shape == (4, T, 3)
+        assert g["length"].tolist() == [80, 120, T, T]
+        np.testing.assert_allclose(g["rmse"], np.concatenate(alone))  # padding leaves the metrics as they were
+        assert g["rmse"] == pytest.approx([0.2, 0.2, 0.1, 0.1])
+        mean = pte.mean_alive(g["pos"], pte.valid_mask(g["length"], T))
+        assert mean[150:, 2] == pytest.approx(1.6)  # after both crashes only the robust episodes count
+
+
+def test_files_with_different_dt_are_not_pooled(tmp_path):
+    a = pte.load_run(write_run(tmp_path / "a.parquet", [[0.0, 0.0, 0.0]]), "x")
+    b = pte.load_run(write_run(tmp_path / "b.parquet", [[0.0, 0.0, 0.0]], dt=0.02), "x")
+    with pytest.raises(ValueError, match="differ in dt"):
+        pte.group_by_label([a, b])

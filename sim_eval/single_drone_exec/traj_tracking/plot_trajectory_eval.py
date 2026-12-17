@@ -38,6 +38,7 @@ numpy, pyarrow and matplotlib: no Isaac Lab needed.
 import argparse
 import csv
 import json
+import math
 import os
 import textwrap
 import warnings
@@ -61,11 +62,37 @@ SERIES = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#62
 SURFACE, INK, INK_2, INK_3, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#8b8a85", "#e6e5e0"
 REF_STYLE = dict(color=INK_2, lw=1.4, ls=(0, (4, 3)))
 
+STEP_KEYS = ("pos", "ref", "vel_w", "setpoint")  # (N, T, 3) per-step arrays
 PER_EPISODE = ("pos", "ref", "vel_w", "setpoint", "length", "died",
                "rmse", "mean_err", "max_err", "effort")
 
 
 # ── loading and grouping ──────────────────────────────────────────────────────────────────────
+
+
+def episode_steps(footer: dict, cfg: dict, slot: np.ndarray) -> int:
+    """Number of policy steps of an episode, so the arrays have the same width whatever the episodes did.
+
+    From the footer's ``max_episode_length``; files written before it was added fall back to
+    ``ceil(episode_length_s / dt)`` from the env config, then to the longest recorded episode. Never
+    less than the steps recorded."""
+    recorded = int(slot.max()) + 1 if slot.size else 0
+    if "max_episode_length" in footer:
+        steps = int(footer["max_episode_length"])
+    elif "episode_length_s" in cfg:
+        steps = math.ceil(float(cfg["episode_length_s"]) / float(footer["dt"]) - 1e-9)
+    else:
+        steps = recorded
+    return max(steps, recorded)
+
+
+def pad_steps(run: dict, steps: int) -> dict:
+    """``run`` with its per-step arrays zero-padded to ``steps`` steps; the padding lies past every
+    episode's ``length``, so the masked statistics ignore it."""
+    extra = steps - run["pos"].shape[1]
+    if extra <= 0:
+        return run
+    return {**run, **{k: np.pad(run[k], ((0, 0), (0, extra), (0, 0))) for k in STEP_KEYS if k in run}}
 
 
 def load_run(path: str, label: str | None = None) -> dict:
@@ -81,7 +108,7 @@ def load_run(path: str, label: str | None = None) -> dict:
     column = {name: table.column(name).to_numpy() for name in table.column_names}
     row, slot = column["episode"].astype(int), column["step"].astype(int) - 1
     died = np.array(json.loads(footer["died"]), dtype=bool)
-    n_episodes, n_steps = len(died), int(slot.max()) + 1 if slot.size else 0
+    n_episodes, n_steps = len(died), episode_steps(footer, cfg, slot)
 
     def grid(names):
         out = np.zeros((n_episodes, n_steps, len(names)), dtype=np.float32)
@@ -113,8 +140,11 @@ def load_run(path: str, label: str | None = None) -> dict:
 def group_by_label(runs: list[dict]) -> dict[str, dict]:
     """Pool the episodes of the runs that share a label, keeping the first-seen label order.
 
+    Runs with fewer steps (older files whose episodes all crashed early) are zero-padded to the
+    longest one before pooling.
+
     Raises:
-        ValueError: if pooled runs differ in policy step or number of steps.
+        ValueError: if pooled runs differ in policy step.
     """
     groups: dict[str, dict] = {}
     for run in runs:
@@ -122,8 +152,11 @@ def group_by_label(runs: list[dict]) -> dict[str, dict]:
         if group is None:
             groups[run["label"]] = dict(run)
             continue
-        if group["dt"] != run["dt"] or group["pos"].shape[1] != run["pos"].shape[1]:
-            raise ValueError(f"label {run['label']!r}: files differ in dt or episode length, can't pool them")
+        if group["dt"] != run["dt"]:
+            raise ValueError(f"label {run['label']!r}: files differ in dt, can't pool them")
+        steps = max(group["pos"].shape[1], run["pos"].shape[1])
+        group.update(pad_steps(group, steps))
+        run = pad_steps(run, steps)
         for key in PER_EPISODE:
             if key in group and key in run:
                 group[key] = np.concatenate([group[key], run[key]])
@@ -360,8 +393,7 @@ def trim_to_episodes(groups: dict[str, dict]) -> dict[str, dict]:
     A timed-out episode lasts max_episode_length - 1 steps, so the last recorded slot belongs to no
     episode; drawing it would show the zero-filled buffer (a reference jumping to the origin)."""
     T = int(max(g["length"].max() for g in groups.values()))
-    steps = ("pos", "ref", "vel_w", "setpoint")
-    return {label: {**g, **{k: g[k][:, :T] for k in steps if k in g}} for label, g in groups.items()}
+    return {label: {**g, **{k: g[k][:, :T] for k in STEP_KEYS if k in g}} for label, g in groups.items()}
 
 
 def _ref_line(g: dict) -> np.ndarray:

@@ -347,7 +347,8 @@ def write_parquet(path: str, base_env, states: dict, length: torch.Tensor, died:
 
     Columns: ``pos_*``, ``target_*`` (reference), ``vel_*``, ``action_*`` and, in velocity mode, the
     setpoint ``vx/vy/vz`` [m/s]; other recorded values (DR draws) under their own names. Footer:
-    ``source``, ``task``, ``checkpoint``, ``dt``, ``env_cfg`` and ``died`` (JSON).
+    ``source``, ``task``, ``checkpoint``, ``dt``, ``max_episode_length`` (policy steps), ``env_cfg`` and
+    ``died`` (JSON).
     """
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -378,6 +379,7 @@ def write_parquet(path: str, base_env, states: dict, length: torch.Tensor, died:
     table = pa.table({name: value.cpu().numpy() for name, value in columns.items()})
     footer = {
         "source": "sim", "task": task, "checkpoint": checkpoint, "dt": repr(base_env.step_dt),
+        "max_episode_length": str(int(base_env.max_episode_length)),
         "env_cfg": json.dumps(base_env.cfg.to_dict(), default=repr), "died": json.dumps(died.tolist()),
     }
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
