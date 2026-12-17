@@ -218,6 +218,21 @@ def test_takeoff_height_flag(monkeypatch):
             mod.main()
 
 
+def test_takeoff_height_is_limited_to_the_arena_fence(monkeypatch):
+    """The --takeoff-height bounds are the fence's own z bounds, not separate numbers."""
+    mod = load_script(monkeypatch)
+    margin_m = 0.01
+    for outside_height_m in (mod.ARENA_MIN_HEIGHT_M - margin_m, mod.ARENA_MAX_HEIGHT_M + margin_m):
+        monkeypatch.setattr(sys, "argv", ["exec_vel", "--checkpoint", "x.pt", "--takeoff-height", str(outside_height_m)])
+        with pytest.raises(SystemExit):
+            mod.main()
+    monkeypatch.setattr(mod, "resolve_obs_hist", lambda *args: (_ for _ in ()).throw(_StopBeforeFlight()))
+    for inside_height_m in (mod.ARENA_MIN_HEIGHT_M, mod.ARENA_MAX_HEIGHT_M):
+        monkeypatch.setattr(sys, "argv", ["exec_vel", "--checkpoint", "x.pt", "--takeoff-height", str(inside_height_m)])
+        with pytest.raises(_StopBeforeFlight):  # past the height check
+            mod.main()
+
+
 def test_goes_to_the_trajectory_start_before_the_policy(monkeypatch):
     """As TrackingEnv's spawn: the policy starts at the reference of step 0, not where it took off."""
     mod = load_script(monkeypatch)
@@ -233,6 +248,65 @@ def test_goes_to_the_trajectory_start_before_the_policy(monkeypatch):
     assert list(go_to[:4]) == pytest.approx(start + [0.0])
     dist = math.dist(start, (0.0, 0.0, 0.5))
     assert go_to[4] == pytest.approx(max(mod.GOTO_MIN_DURATION_S, dist / mod.GOTO_SPEED))
+
+
+# ── Ctrl+C before the policy: stop() lands, and nothing overrides that land ────
+
+def _stop_on_first_sleep(monkeypatch, controller, sleeping_module, after_command=None):
+    """Make the first sleep of `sleeping_module` (after `after_command` was sent, if given) run
+    controller.stop(), as Ctrl+C does from the main thread."""
+    cf = controller.cf
+
+    def sleep_then_stop(duration_s):
+        if controller.running and (after_command is None or cf.calls_to(after_command)):
+            controller.stop()
+
+    fast_time = types.SimpleNamespace(time=time.time, perf_counter=time.perf_counter, sleep=sleep_then_stop)
+    monkeypatch.setattr(sleeping_module, "time", fast_time)
+
+
+def _assert_landed_once_and_nothing_after(cf):
+    names = [name for name, _ in cf.sent]
+    assert cf.calls_to("land") == [(0.0, 2.0)], "the flight lands exactly once"
+    after_land = names[names.index("land") + 1:]
+    assert not {"takeoff", "go_to", "send_velocity_world_setpoint"} & set(after_land), after_land
+    assert cf.calls_to("send_stop_setpoint") == [], "a motor cut in flight drops the drone"
+
+
+def test_stop_during_takeoff_lands_and_never_goes_to_the_trajectory_start(monkeypatch):
+    mod = load_script(monkeypatch)
+    cf = TrajFakeCf(50, pos=moving)
+    mod.Crazyflie = lambda **kwargs: cf
+    controller = mod.CrazyflieController(uri="fake", agent=FakeAgent(3))
+    controller._start_logging()
+    _stop_on_first_sleep(monkeypatch, controller, sys.modules["common.utils"], after_command="takeoff")
+    controller.control_loop()
+    assert len(cf.calls_to("takeoff")) == 1
+    assert cf.calls_to("go_to") == []
+    _assert_landed_once_and_nothing_after(cf)
+
+
+def test_stop_during_the_go_to_lands_and_never_starts_the_policy(monkeypatch):
+    mod = load_script(monkeypatch)
+    cf = TrajFakeCf(50, pos=moving)
+    mod.Crazyflie = lambda **kwargs: cf
+    controller = mod.CrazyflieController(uri="fake", agent=FakeAgent(3))
+    controller._start_logging()
+    _stop_on_first_sleep(monkeypatch, controller, sys.modules["common.utils"], after_command="go_to")
+    controller.control_loop()
+    assert len(cf.calls_to("go_to")) == 1
+    _assert_landed_once_and_nothing_after(cf)
+
+
+def test_stop_before_the_first_position_never_takes_off(monkeypatch):
+    mod = load_script(monkeypatch)
+    cf = TrajFakeCf(50, pos=moving)
+    mod.Crazyflie = lambda **kwargs: cf
+    controller = mod.CrazyflieController(uri="fake", agent=FakeAgent(3))  # no logging: no position arrives
+    _stop_on_first_sleep(monkeypatch, controller, mod)
+    controller.control_loop()
+    assert cf.calls_to("takeoff") == [] and cf.calls_to("go_to") == []
+    _assert_landed_once_and_nothing_after(cf)
 
 
 # ── Geofence: brake, fly back to SAFE_HOVER_POS, hover, land ───────────────────

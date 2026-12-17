@@ -41,6 +41,40 @@ def land_once(controller, duration: float = 2.0) -> None:
     hand_over_and_land(controller.cf, duration)
 
 
+def takeoff_unless_landing(controller, height_m: float, duration_s: float) -> bool:
+    """High-level takeoff unless stopping or landing. True if sent."""
+    with controller.lock:
+        if controller.landing or not controller.running:
+            return False
+        controller.cf.high_level_commander.takeoff(height_m, duration_s)
+        return True
+
+
+def go_to_unless_landing(controller, position_world_m: Sequence[float], duration_s: float,
+                         hand_over_from_low_level: bool = False) -> bool:
+    """High-level go_to (world, yaw 0) unless landing. True if sent.
+
+    Sent under land_once's lock, so a later land always overrides it. hand_over_from_low_level:
+    notify_setpoint_stop first, after streamed setpoints."""
+    with controller.lock:
+        if controller.landing:
+            return False
+        if hand_over_from_low_level:
+            hand_over_and_go_to(controller.cf, position_world_m, duration_s)
+        else:
+            controller.cf.high_level_commander.go_to(*[float(v) for v in position_world_m], 0.0, duration_s)
+        return True
+
+
+def wait_while_flight_continues(controller, duration_s: float, poll_interval_s: float = 0.1) -> bool:
+    """Sleep up to duration_s. False early if stopped or landing (a lost link sets running False)."""
+    for _ in range(max(1, round(duration_s / poll_interval_s))):
+        if not controller.running or controller.landing:
+            return False
+        time.sleep(poll_interval_s)
+    return controller.running and not controller.landing
+
+
 def emergency_land(controller) -> None:
     logger = logging.getLogger("CrazyflieRL")
     logger.warning("EMERGENCY LANDING triggered")
@@ -98,7 +132,11 @@ class Fence:
 
 # Set inside the arena with a margin: the drone keeps moving while it brakes.
 # The tracking trajectory spans x ±1.5, y ±0.53, z 1.0 m.
-ARENA_FENCE = Fence(lo=(-2.0, -1.0, 0.3), hi=(2.0, 1.0, 1.8))
+ARENA_MIN_X_M, ARENA_MAX_X_M = -2.0, 2.0
+ARENA_MIN_Y_M, ARENA_MAX_Y_M = -1.0, 1.0
+ARENA_MIN_HEIGHT_M, ARENA_MAX_HEIGHT_M = 0.3, 1.8
+ARENA_FENCE = Fence(lo=(ARENA_MIN_X_M, ARENA_MIN_Y_M, ARENA_MIN_HEIGHT_M),
+                    hi=(ARENA_MAX_X_M, ARENA_MAX_Y_M, ARENA_MAX_HEIGHT_M))
 
 
 def hover_for(controller, duration: float, stale_timeout_s: float) -> bool:
@@ -131,16 +169,16 @@ def fly_back_and_land(controller, fence: Fence, reason: str, pos: torch.Tensor, 
     logger.error(f"{reason} — braking, then hover at {fence.safe_hover_pos} and land")
     controller.running = False
     try:
-        brake = fence.clamp(pos)
-        hand_over_and_go_to(controller.cf, brake.tolist(), fence.brake_s)
+        brake_position = fence.clamp(pos).tolist()
+        if not go_to_unless_landing(controller, brake_position, fence.brake_s, hand_over_from_low_level=True):
+            return
         if not hover_for(controller, fence.brake_s, stale_timeout_s):
             return
-        dist = math.dist(fence.safe_hover_pos, brake.tolist())
-        duration = max(fence.min_fly_back_s, dist / fence.fly_back_speed)
-        if controller.landing:
+        distance_to_safe_hover_m = math.dist(fence.safe_hover_pos, brake_position)
+        fly_back_duration_s = max(fence.min_fly_back_s, distance_to_safe_hover_m / fence.fly_back_speed)
+        if not go_to_unless_landing(controller, fence.safe_hover_pos, fly_back_duration_s):
             return
-        controller.cf.high_level_commander.go_to(*fence.safe_hover_pos, 0.0, duration)
-        if not hover_for(controller, duration + fence.hover_s, stale_timeout_s):
+        if not hover_for(controller, fly_back_duration_s + fence.hover_s, stale_timeout_s):
             return
         logger.info(f"Hovering at {fence.safe_hover_pos}. Current pos: {controller.current_pos} — landing")
         land_once(controller)
@@ -210,18 +248,24 @@ def read_obs_hist(checkpoint_path: Optional[str]) -> Optional[Tuple[int, int]]:
         return None
     with open(path) as f:
         text = f.read()
-    k = re.search(r"^obs_input_hist:\s*(\d+)\s*$", text, re.MULTILINE)
-    m = re.search(r"^action_input_hist:\s*(\d+)\s*$", text, re.MULTILINE)
-    return (int(k.group(1)), int(m.group(1))) if k and m else None
+    obs_hist_match = re.search(r"^obs_input_hist:\s*(\d+)\s*$", text, re.MULTILINE)
+    action_hist_match = re.search(r"^action_input_hist:\s*(\d+)\s*$", text, re.MULTILINE)
+    if obs_hist_match is None and action_hist_match is None:
+        return None
+    if obs_hist_match is None:
+        logger.warning("env.yaml has no obs_input_hist: K=1")
+    if action_hist_match is None:
+        logger.warning("env.yaml has no action_input_hist: M=0")
+    obs_input_hist = int(obs_hist_match.group(1)) if obs_hist_match else 1
+    action_input_hist = int(action_hist_match.group(1)) if action_hist_match else 0
+    return obs_input_hist, action_input_hist
 
 
 def resolve_obs_hist(checkpoint_path: Optional[str], flag_k: Optional[int],
                      flag_m: Optional[int]) -> Tuple[int, int]:
     """Frames K and past actions M the policy was trained with.
 
-    The checkpoint fixes only the input width, and equal widths load silently (hover: K=1, M=2
-    and K=2, M=0 both give 12), so env.yaml wins and a flag that disagrees raises. Without
-    env.yaml the flags decide, defaulting to K=1, M=0.
+    env.yaml wins; a disagreeing flag raises. Without env.yaml: the flags, else K=1, M=0.
     """
     trained = read_obs_hist(checkpoint_path)
     if trained is None:

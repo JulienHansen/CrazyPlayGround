@@ -19,7 +19,8 @@ from cflib.crazyflie.log import LogConfig
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.flight_recorder import CrazyflieStateBase
 from common.utils import (emergency_land, land_once, quat_apply, quat_inv, wait_until,
-                          add_run_args, positive_int, nonnegative_int, resolve_obs_hist)
+                          add_run_args, positive_int, nonnegative_int, resolve_obs_hist,
+                          takeoff_unless_landing)
 
 # skrl imports
 from skrl.models.torch import Model, GaussianMixin
@@ -141,7 +142,9 @@ class CrazyflieController(CrazyflieStateBase):
 
     def _connected(self, uri: str):
         logger.info(f"Connected to {uri}, taking off...")
-        self.cf.high_level_commander.takeoff(0.5, 1)
+        if not takeoff_unless_landing(self, 0.5, 1.0):  # stop() ran while connecting: it has landed
+            logger.info("Stopped before takeoff — not taking off")
+            return
         time.sleep(1.5)
         self.setup_state_logging()
         self._add_log_block("imu", IMU_VARS, "current_imu")

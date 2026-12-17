@@ -209,6 +209,21 @@ def test_stop_writes_the_file_even_if_close_link_fails(script, tmp_path):
     assert pq.read_table(tmp_path / "flight.parquet").to_pydict()["step"] == list(range(20))
 
 
+def test_connecting_after_stop_never_takes_off(tmp_path, monkeypatch):
+    """Ctrl+C while the radio connects: stop() has landed, so the late _connected must not take off."""
+    mod = load_script("exec_vel", monkeypatch)
+    cf = FakeCf(10)
+    mod.Crazyflie = lambda **kwargs: cf
+    run_args = argparse.Namespace(record_path=None, record_every=1, log_every=1)
+    controller = mod.CrazyflieController(uri="fake", agent=FakeAgent(3), run_args=run_args,
+                                         initial_target=[0.0, 0.0, 1.0])
+    controller.stop()
+    controller._connected("fake")
+    assert cf.calls_to("takeoff") == []
+    assert cf.calls_to("land") == [(0.0, 2.0)]
+    assert cf.configs == {}, "_connected returned before the telemetry logging and the control loop"
+
+
 def test_analyser_reads_exec_vel_recording(tmp_path, monkeypatch):
     """analyze_vel reads the columns exec_vel really records, so the two cannot drift apart."""
     fly(load_script("exec_vel", monkeypatch), tmp_path, steps=50)

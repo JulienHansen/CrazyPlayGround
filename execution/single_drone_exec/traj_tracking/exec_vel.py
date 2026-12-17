@@ -20,8 +20,10 @@ from skrl.resources.preprocessors.torch import RunningStandardScaler
 
 # Make the `common` package importable; appended so it cannot shadow installed modules.
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from common.utils import (ARENA_FENCE, emergency_land, fly_back_and_land, land_once, positive_int,
-                          nonnegative_int, resolve_obs_hist)
+from common.utils import (ARENA_FENCE, ARENA_MAX_HEIGHT_M, ARENA_MIN_HEIGHT_M, emergency_land,
+                          fly_back_and_land, go_to_unless_landing, land_once, positive_int,
+                          nonnegative_int, resolve_obs_hist, takeoff_unless_landing,
+                          wait_while_flight_continues)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 logging.basicConfig(format="{asctime} [{levelname}] {message}",
@@ -291,13 +293,17 @@ class CrazyflieController:
 
     def control_loop(self):
         """Phase 1: HLC takeoff, then go_to the trajectory start. Phase 2: NN velocity-control tracking."""
-        TAKEOFF_HEIGHT   = self.takeoff_height
-        TAKEOFF_DURATION = 3.0
-        STABILIZE_PAUSE  = 1.0
+        TAKEOFF_HEIGHT_M   = self.takeoff_height
+        TAKEOFF_DURATION_S = 3.0
+        STABILIZE_PAUSE_S  = 1.0
+        # Each phase below returns early once stop() runs: stop() lands, and a takeoff or go_to
+        # sent after that land would override it and leave the drone hovering.
 
         logger.info("Waiting for position data...")
         while not self.position_received and self.running:
             time.sleep(0.1)
+        if not self.running:
+            return
         logger.info(f"Position received: {self.current_pos}")
 
         # Enable the high-level commander; the firmware ignores takeoff/land
@@ -311,22 +317,26 @@ class CrazyflieController:
         time.sleep(0.5)
 
         # ── Phase 1: position-controlled takeoff ─────────────────────────────
-        logger.info(f"Takeoff to {TAKEOFF_HEIGHT} m ...")
-        self.cf.high_level_commander.takeoff(TAKEOFF_HEIGHT, TAKEOFF_DURATION)
-        time.sleep(TAKEOFF_DURATION + STABILIZE_PAUSE)
+        logger.info(f"Takeoff to {TAKEOFF_HEIGHT_M} m ...")
+        if not takeoff_unless_landing(self, TAKEOFF_HEIGHT_M, TAKEOFF_DURATION_S):
+            return
+        if not wait_while_flight_continues(self, TAKEOFF_DURATION_S + STABILIZE_PAUSE_S):
+            return
         logger.info(f"Takeoff complete. Current pos: {self.current_pos}")
 
         # ── Phase 1b: HLC go_to the trajectory start ─────────────────────────
         # TrackingEnv spawns each episode within 0.3 m of the reference at t = 0 and ends it past
         # reset_thres (0.8 m): start the policy there, with the trajectory clock at step 0.
-        start_w = trajectory_start_world()
+        trajectory_start_position = trajectory_start_world()
         with self.lock:
-            dist = (start_w - self.current_pos).norm().item()
-        goto_duration = max(GOTO_MIN_DURATION_S, dist / GOTO_SPEED)
-        logger.info(f"Go to trajectory start {[round(v, 2) for v in start_w.tolist()]} "
-                    f"({dist:.2f} m, {goto_duration:.1f} s) ...")
-        self.cf.high_level_commander.go_to(*start_w.tolist(), 0.0, goto_duration)
-        time.sleep(goto_duration + STABILIZE_PAUSE)
+            distance_to_start_m = (trajectory_start_position - self.current_pos).norm().item()
+        goto_duration_s = max(GOTO_MIN_DURATION_S, distance_to_start_m / GOTO_SPEED)
+        logger.info(f"Go to trajectory start {[round(v, 2) for v in trajectory_start_position.tolist()]} "
+                    f"({distance_to_start_m:.2f} m, {goto_duration_s:.1f} s) ...")
+        if not go_to_unless_landing(self, trajectory_start_position.tolist(), goto_duration_s):
+            return
+        if not wait_while_flight_continues(self, goto_duration_s + STABILIZE_PAUSE_S):
+            return
         logger.info(f"At trajectory start. Current pos: {self.current_pos}")
 
         # ── Phase 2: NN velocity control ──────────────────────────────────────
@@ -438,11 +448,13 @@ def main():
     parser.add_argument("--action-input-hist", type=nonnegative_int, default=None,
                         help="Past commanded actions M the policy was trained with. Same rule as K.")
     parser.add_argument("--takeoff-height", type=float, default=None,
-                        help=f"High-level-commander takeoff height in m, 0.2-2.0 (default: the trajectory's "
-                             f"z, {TRAJ_ORIGIN[2]}). The policy then climbs or descends to the trajectory.")
+                        help=f"High-level-commander takeoff height in m, within the arena fence "
+                             f"{ARENA_MIN_HEIGHT_M}-{ARENA_MAX_HEIGHT_M} (default: the trajectory's z, "
+                             f"{TRAJ_ORIGIN[2]}). The policy then climbs or descends to the trajectory.")
     args = parser.parse_args()
-    if args.takeoff_height is not None and not 0.2 <= args.takeoff_height <= 2.0:
-        parser.error(f"--takeoff-height must be between 0.2 m and 2.0 m, got {args.takeoff_height}")
+    if args.takeoff_height is not None and not ARENA_MIN_HEIGHT_M <= args.takeoff_height <= ARENA_MAX_HEIGHT_M:
+        parser.error(f"--takeoff-height must be within the arena fence, between {ARENA_MIN_HEIGHT_M} m and "
+                     f"{ARENA_MAX_HEIGHT_M} m, got {args.takeoff_height}")
 
     try:
         k, m = resolve_obs_hist(args.checkpoint, args.obs_input_hist, args.action_input_hist)
