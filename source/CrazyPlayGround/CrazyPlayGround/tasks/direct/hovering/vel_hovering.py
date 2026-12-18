@@ -29,9 +29,8 @@ Actuation randomisation: per episode, the thrust and moment that reach the body 
 controller's output times random factors; the cascade PID still assumes nominal motors, so
 the policy has to absorb the mismatch.
 
-Distance reward shape: ``"tanh"`` (default, almost flat near the goal) or ``"exp"``, a single
-exponential that is steeper near the goal, or ``"multiexp"``, the mean of several exponentials
-(coarse pull from afar plus a fine peak near the goal).
+Distance reward shape: ``"tanh"`` (default, almost flat near the goal) or ``"multiexp"``, the mean
+of several exponentials (coarse pull from afar plus a fine peak near the goal).
 
 Distance curriculum (``distance_reward_curriculum_ratio > 0``): the length L decays
 exponentially from ``distance_reward_length`` to ``distance_reward_length_min`` over
@@ -164,7 +163,6 @@ class QuadcopterEnvCfg(DirectRLEnvCfg):
     motor_tau_range: tuple[float, float] = (0.090, 0.134)
     # distance-to-goal reward shape; all are 1 at the goal, so the term's weight keeps its meaning:
     # "tanh" = 1 - tanh(d / L), almost flat near the goal (94 % of max at 5 cm with L = 0.8);
-    # "exp"  = exp(-d / L), steeper near the goal (slope 1 / L at d = 0)
     # "multiexp" = mean_k exp(-d / (L * scale_k)), coarse + fine
     distance_reward_shape: str = "tanh"
     distance_reward_length: float = 0.8  # L in metres, shared by all shapes
@@ -197,8 +195,9 @@ def check_cfg(cfg: QuadcopterEnvCfg):
         (0.0 < torque_lo <= torque_hi, f"torque_scale_range must satisfy 0 < min <= max, got {cfg.torque_scale_range}"),
         (0.0 <= tau_lo <= tau_hi, f"motor_tau_range must satisfy 0 <= min <= max, got {cfg.motor_tau_range}"),
         (
-            cfg.distance_reward_shape in ("tanh", "exp", "multiexp"),
-            f"distance_reward_shape must be 'tanh', 'exp' or 'multiexp', got {cfg.distance_reward_shape!r}",
+            cfg.distance_reward_shape in ("tanh", "multiexp"),
+            "distance_reward_shape must be 'tanh' or 'multiexp' (a single exponential is 'multiexp' "
+            f"with distance_reward_scales=[1.0]), got {cfg.distance_reward_shape!r}",
         ),
         (cfg.distance_reward_length > 0.0, f"distance_reward_length must be > 0, got {cfg.distance_reward_length}"),
         (
@@ -424,8 +423,6 @@ class QuadcopterEnv(DirectRLEnv):
     def _distance_reward(self, distance: torch.Tensor) -> torch.Tensor:
         """Distance-to-goal reward in [0, 1], 1 at the goal; shape set by distance_reward_shape."""
         length = self._distance_reward_length()
-        if self.cfg.distance_reward_shape == "exp":
-            return torch.exp(-distance / length)
         if self.cfg.distance_reward_shape == "multiexp":
             scales = torch.tensor(self.cfg.distance_reward_scales, device=distance.device)
             return torch.exp(-distance[:, None] / (length * scales)).mean(1)

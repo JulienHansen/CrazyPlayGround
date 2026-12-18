@@ -80,6 +80,7 @@ def step_terms(env, cmd):
         {"thrust_scale_range": (0.0, 1.2)},
         {"torque_scale_range": (1.2, 1.1)},
         {"distance_reward_shape": "gauss"},
+        {"distance_reward_shape": "exp"},
         {"distance_reward_length": 0.0},
         {"distance_reward_shape": "multiexp", "distance_reward_scales": ()},
         {"distance_reward_shape": "multiexp", "distance_reward_scales": (1.0, 0.0)},
@@ -359,10 +360,14 @@ def test_thrust_torque_scaling():
         env.close()
 
 
-@pytest.mark.parametrize("shape", ["tanh", "exp", "multiexp"])
-def test_reward_terms(shape):
+@pytest.mark.parametrize(
+    "shape, scales", [("tanh", (1.0, 0.1)), ("multiexp", (1.0, 0.1)), ("multiexp", (1.0,))],
+    ids=["tanh", "multiexp", "single-exp"],
+)
+def test_reward_terms(shape, scales):
     length = 0.2                                    # not the default, so a hard-coded 0.3 or 0.8 would fail
-    env = make_env(distance_reward_shape=shape, distance_reward_length=length, action_rate_reward_scale=-0.5)
+    env = make_env(distance_reward_shape=shape, distance_reward_scales=scales, distance_reward_length=length,
+                   action_rate_reward_scale=-0.5)
     try:
         env.reset()
         env.episode_length_buf[:] = 0
@@ -373,11 +378,12 @@ def test_reward_terms(shape):
             torch.testing.assert_close(reward, sum(terms.values()))
             # each term recomputed from the sim state (no env reset in between, so same state)
             d = torch.linalg.norm(env._desired_pos_w - data.root_pos_w, dim=1)
-            mapped = {
-                "tanh": 1 - torch.tanh(d / length),
-                "exp": torch.exp(-d / length),
-                "multiexp": torch.stack([torch.exp(-d / (length * s)) for s in cfg.distance_reward_scales]).mean(0),
-            }[shape]
+            if shape == "tanh":
+                mapped = 1 - torch.tanh(d / length)
+            elif scales == (1.0,):
+                mapped = torch.exp(-d / length)
+            else:
+                mapped = torch.stack([torch.exp(-d / (length * s)) for s in scales]).mean(0)
             torch.testing.assert_close(terms["distance_to_goal"], mapped * cfg.distance_to_goal_reward_scale * dt)
             torch.testing.assert_close(terms["lin_vel"], data.root_lin_vel_b.square().sum(1) * cfg.lin_vel_reward_scale * dt)
             torch.testing.assert_close(terms["ang_vel"], data.root_ang_vel_b.square().sum(1) * cfg.ang_vel_reward_scale * dt)
