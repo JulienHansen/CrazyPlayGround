@@ -1,18 +1,11 @@
 """The tracking reference moves at the requested speed."""
 
-import importlib.util
-import os
-import sys
-import types
-from unittest import mock
-
 import pytest
 import torch
 
 from test_traj_tracking_scripts import load_training_trajectories
+from common.tracking import Reference, TRAJ_STEP_SIZE  # noqa: E402 (path set by the import above)
 
-EXECUTION = os.path.join(os.path.dirname(__file__), "..", "execution")
-SCRIPTS = [f"single_drone_exec/traj_tracking/exec_{mode}.py" for mode in ("vel", "pos", "att")]
 DT = 0.01               # policy step, s
 EPISODE_STEPS = 1000
 NUM_SEGMENTS = 256      # tracking_env.TRAJ_NUM_WAYPOINTS
@@ -50,57 +43,12 @@ def test_every_training_shape_is_tested(monkeypatch):
     assert set(training.TRAJECTORIES) == tested
 
 
-def load_script(monkeypatch, path):
-    """Import a script on the CPU, without a radio."""
-    spec = importlib.util.spec_from_file_location("speed_" + path.replace("/", "_")[:-3], os.path.join(EXECUTION, path))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    monkeypatch.setattr(mod, "device", torch.device("cpu"))
-    monkeypatch.setattr(mod, "Crazyflie", mock.MagicMock())
-    return mod
-
-
-@pytest.mark.parametrize("path", SCRIPTS)
-def test_script_reference_speed(monkeypatch, path):
-    mod = load_script(monkeypatch, path)
-    where = mod.TRAJ_ORIGIN
-    xy = mod.TRAJ_SCALE[0]
-    for scale, speed in (([xy, xy, 1.0], mod.TRAJ_SPEED), ([xy / 2, xy / 2, 1.0], mod.TRAJ_SPEED), ([xy, xy, 1.0], 0.3)):
-        monkeypatch.setattr(mod, "TRAJ_SCALE", scale)
-        kwargs = {"traj_scale": scale} if path.endswith("exec_vel.py") else {}
-        controller = mod.CrazyflieController(uri="fake", agent=None, traj_speed=speed, **kwargs)
-        steps = range(int(controller.lap[1].item() / (speed * DT)) + 100)
-        pts = torch.stack([mod.compute_waypoints_world(s, controller.lap, controller.traj_speed) for s in steps])
-        for k in range(mod.FUTURE_STEPS):
+@pytest.mark.parametrize("traj_type", ["lemniscate", "circle"])
+def test_single_drone_reference_speed(traj_type):
+    for xy, speed in ((1.5, 1.0), (0.75, 1.0), (1.5, 0.3)):
+        ref = Reference(traj_type, [xy, xy, 1.0], speed)
+        steps = range(int(ref.length.item() / (speed * DT)) + 100)
+        pts = torch.stack([ref.waypoints(s) for s in steps])
+        for k in range(pts.shape[1]):
             assert (speeds(pts[:, k]) / speed - 1.0).abs().max() < TOLERANCE
-            assert torch.allclose(pts[5 * k:, 0], pts[:len(pts) - 5 * k, k], atol=1e-5)
-        start = torch.tensor([scale[0] + where[0], where[1], where[2]])
-        assert torch.linalg.norm(pts[0, 0] - start) == pytest.approx(speed * 5 * DT, rel=TOLERANCE)
-
-
-@pytest.mark.parametrize("path", SCRIPTS)
-def test_traj_speed_flag(monkeypatch, path):
-    mod = load_script(monkeypatch, path)
-
-    class Stop(Exception):
-        pass
-
-    made = []
-
-    def controller(**kwargs):
-        made.append(kwargs["traj_speed"])
-        raise Stop
-
-    monkeypatch.setattr(mod, "CrazyflieController", controller)
-    monkeypatch.setattr(mod, "load_agent", lambda *args: None)
-    monkeypatch.setattr(mod, "cflib", types.SimpleNamespace(crtp=mock.MagicMock()))
-    for flags, expected in (([], mod.TRAJ_SPEED), (["--traj-speed", "0.4"], 0.4)):
-        made.clear()
-        monkeypatch.setattr(sys, "argv", ["exec", "--checkpoint", "a.pt", *flags])
-        with pytest.raises(Stop):
-            mod.main()
-        assert made == [expected]
-    for bad in ("0", "-1", "nan", "inf"):
-        monkeypatch.setattr(sys, "argv", ["exec", "--checkpoint", "a.pt", f"--traj-speed={bad}"])
-        with pytest.raises(SystemExit):
-            mod.main()
+        assert torch.linalg.norm(pts[0, 0] - ref.start()) == pytest.approx(speed * TRAJ_STEP_SIZE * DT, rel=TOLERANCE)

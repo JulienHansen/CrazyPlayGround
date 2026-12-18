@@ -27,6 +27,13 @@ def hand_over_and_go_to(cf, pos_w: Sequence[float], duration: float) -> None:
     cf.high_level_commander.go_to(*[float(v) for v in pos_w], 0.0, duration)
 
 
+def _before_hand_over(controller) -> None:
+    """Run the controller's `before_hand_over` hook, if any."""
+    hook = getattr(controller, "before_hand_over", None)
+    if hook is not None:
+        hook()
+
+
 def land_once(controller, duration: float = 2.0) -> None:
     """hand_over_and_land, unless this flight is already landing.
 
@@ -38,6 +45,7 @@ def land_once(controller, duration: float = 2.0) -> None:
         if controller.landing:
             return
         controller.landing = True
+    _before_hand_over(controller)
     hand_over_and_land(controller.cf, duration)
 
 
@@ -60,6 +68,7 @@ def go_to_unless_landing(controller, position_world_m: Sequence[float], duration
         if controller.landing:
             return False
         if hand_over_from_low_level:
+            _before_hand_over(controller)  # under the lock: after a land, it would cancel it
             hand_over_and_go_to(controller.cf, position_world_m, duration_s)
         else:
             controller.cf.high_level_commander.go_to(*[float(v) for v in position_world_m], 0.0, duration_s)
@@ -239,6 +248,71 @@ def positive_float(text: str) -> float:
 logger = logging.getLogger("CrazyflieRL")
 
 
+def env_yaml_path(checkpoint_path: Optional[str]) -> Optional[str]:
+    """<name>_params/env.yaml beside <name>.pt, else <run>/params/env.yaml, else None."""
+    if not checkpoint_path:
+        return None
+    ckpt = os.path.abspath(checkpoint_path)
+    candidates = (os.path.join(os.path.splitext(ckpt)[0] + "_params", "env.yaml"),
+                  os.path.join(os.path.dirname(os.path.dirname(ckpt)), "params", "env.yaml"))
+    return next((p for p in candidates if os.path.exists(p)), None)
+
+
+def _yaml_scalar(text: str):
+    """Plain YAML scalar -> Python value."""
+    text = text.strip()
+    if text in ("true", "false"):
+        return text == "true"
+    if text in ("null", "~", ""):
+        return None
+    for cast in (int, float):
+        try:
+            return cast(text)
+        except ValueError:
+            pass
+    return text.strip("'\"")
+
+
+def read_env_cfg(checkpoint_path: Optional[str]) -> dict:
+    """The run's env.yaml as a flat dict (nested keys as "sim.dt"), or {}. yaml.safe_load rejects !!python/tuple."""
+    path = env_yaml_path(checkpoint_path)
+    if path is None:
+        return {}
+    cfg, parent = {"_path": path}, None
+    with open(path) as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if line.startswith("- "):
+                if parent is not None:
+                    if not isinstance(cfg.get(parent), list):
+                        cfg[parent] = []
+                    cfg[parent].append(_yaml_scalar(line[2:]))
+                continue
+            top = re.match(r"^([A-Za-z_]\w*):\s*(.*)$", line)
+            if top:
+                parent, value = top.group(1), top.group(2)
+                cfg[parent] = None if value in ("", "!!python/tuple") else _yaml_scalar(value)
+                continue
+            child = re.match(r"^  ([A-Za-z_]\w*):\s*(.*)$", line)
+            if child and parent is not None and child.group(2) not in ("", "!!python/tuple"):
+                cfg[f"{parent}.{child.group(1)}"] = _yaml_scalar(child.group(2))
+    return cfg
+
+
+def check_env_contract(env_cfg: dict, control_mode: str, policy_dt: float = 0.01) -> None:
+    """Raise ValueError if the run's env differs from what the script flies. Missing keys pass."""
+    expected = {"control_mode": control_mode, "future_traj_steps": 4, "traj_step_size": 5.0}
+    for name, value in expected.items():
+        if env_cfg.get(name) is not None and env_cfg[name] != value:
+            raise ValueError(f"the training run's {name} is {env_cfg[name]!r}; this script flies {value!r}")
+    dt, decimation = env_cfg.get("sim.dt"), env_cfg.get("decimation")
+    if dt is not None and decimation is not None and abs(dt * decimation - policy_dt) > 1e-9:
+        raise ValueError(f"the training run's policy step is sim.dt {dt} x decimation {decimation} "
+                         f"= {dt * decimation:g} s; this script steps every {policy_dt:g} s")
+
+
 def read_obs_hist(checkpoint_path: Optional[str]) -> Optional[Tuple[int, int]]:
     """(obs_input_hist, action_input_hist) from the training run's env.yaml, or None.
 
@@ -246,12 +320,7 @@ def read_obs_hist(checkpoint_path: Optional[str]) -> Optional[Tuple[int, int]]:
     the two knobs, not the stale `observation_space`, by regex: yaml.safe_load rejects the
     file's !!python/tuple tags.
     """
-    if not checkpoint_path:
-        return None
-    ckpt = os.path.abspath(checkpoint_path)
-    candidates = (os.path.join(os.path.splitext(ckpt)[0] + "_params", "env.yaml"),
-                  os.path.join(os.path.dirname(os.path.dirname(ckpt)), "params", "env.yaml"))
-    path = next((p for p in candidates if os.path.exists(p)), None)
+    path = env_yaml_path(checkpoint_path)
     if path is None:
         return None
     with open(path) as f:
