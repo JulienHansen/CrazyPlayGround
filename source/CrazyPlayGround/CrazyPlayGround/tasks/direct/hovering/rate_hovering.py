@@ -1,8 +1,8 @@
 """Body-rate-controlled hovering: action [p, q, r, T] in [-1, 1]^4 into the rate loop of the cascade PID.
 
 Rates = a[:3] * max_body_rate; thrust = T_min + (a[3] + 1) / 2 * (T_max - T_min), with
-T_min/T_max = min/max_thrust_scale * m*g, max_thrust_scale defaulting to the firmware cap
-drone.max_thrust / (m*g) = 1.5387. So a = 0 is a 1.02 * m*g climb, not hover, and
+T_min/T_max = min/max_thrust_scale * m*g, max_thrust_scale defaulting to the thrust at 60000 PWM
+(drone.firmware.thrust_setpoint_max), 1.4087 * m*g. So a = 0 is a 0.95 * m*g sink, not hover, and
 empty action-history slots hold ``history_fill_value`` (-10), which the controller never sees.
 Defaults are the plain task: no noise, no DR; only the motor tau is drawn per episode.
 
@@ -86,7 +86,7 @@ class QuadcopterEnvCfg(DirectRLEnvCfg):
 
     max_body_rate = math.pi  # rad/s (~180 deg/s) max angular rate per axis
     min_thrust_scale = 0.5   # fraction of hover thrust
-    max_thrust_scale: float | None = None  # fraction of hover thrust; None = drone.max_thrust / (m·g), the firmware cap (1.5387)
+    max_thrust_scale: float | None = None  # [m·g]; None = derived from crazyflie.yaml
     history_fill_value: float = -10.0  # "no command" in empty action slots; outside [-1, 1], never sent to the controller
 
     ui_window_class_type = QuadcopterEnvWindow
@@ -273,7 +273,7 @@ class QuadcopterEnv(DirectRLEnv):
         self._hover_thrust = drone_cfg.physics.mass * 9.81
         self._min_thrust = self.cfg.min_thrust_scale * self._hover_thrust
         self._max_thrust_scale = resolve_max_thrust_scale(
-            self.cfg.max_thrust_scale, drone_cfg.physics.mass, drone_cfg.physics.max_thrust
+            self.cfg.max_thrust_scale, drone_cfg.physics.mass, drone_cfg.physics.max_setpoint_thrust
         )
         self._max_thrust = self._max_thrust_scale * self._hover_thrust
 
@@ -289,7 +289,7 @@ class QuadcopterEnv(DirectRLEnv):
         self.obs_window_fresh = torch.ones(n, dtype=torch.bool, device=dev)
         # last commanded actions, newest last; feeds the action history, the latency and the
         # action-rate penalty. Length >= 2 so the penalty always has a previous command.
-        # Empty slots hold history_fill_value (-10), never sent to the controller: a = 0 is a climb.
+        # Empty slots hold history_fill_value (-10), never sent to the controller: a = 0 is a sink.
         buf_len = max(cfg.action_input_hist, self.delay_max_steps + 1, 2)
         self.cmd_history = torch.full((n, buf_len, ACTION_DIM), cfg.history_fill_value, device=dev)
         self.delay_steps = torch.full((n,), self.delay_min_steps, dtype=torch.long, device=dev)

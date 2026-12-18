@@ -13,6 +13,7 @@ import ast
 import hashlib
 import importlib
 import importlib.util
+import inspect
 import math
 import os
 import sys
@@ -32,8 +33,11 @@ PKG = os.path.join(HERE, "..", "source", "CrazyPlayGround", "CrazyPlayGround")
 sys.path.append(PKG)
 from analyze_vel import compute_metrics, load_flight  # noqa: E402
 from cflib.crazyflie.log import LogConfig  # noqa: E402
-from controllers import load_config, resolve_max_thrust_scale  # noqa: E402
+from common.utils import load_thrust_params  # noqa: E402
 
+EXECUTION = os.path.join(HERE, "..", "execution")
+THRUST_SCRIPTS = ["single_drone_exec/hover/exec_rate.py", "single_drone_exec/hover/exec_att.py",
+                  "single_drone_exec/traj_tracking/exec_att.py", "multi_drones_exec/traj_tracking/exec_att.py"]
 COMMON_DIR = os.path.realpath(os.path.join(HERE, "..", "execution", "single_drone_exec", "common"))
 
 SCRIPTS = {
@@ -284,11 +288,11 @@ def test_exec_rate_uses_gyro_and_enables_rate_mode(tmp_path, monkeypatch):
     assert len(cf.calls_to("send_setpoint_manual")) == 5
 
 
-def test_exec_rate_thrust_mapping_is_measured_hover_and_uncapped_full_thrust(tmp_path, monkeypatch):
+def test_exec_rate_thrust_mapping_is_measured_hover_and_full_thrust_at_100_pct(tmp_path, monkeypatch):
     """The policy's hover action gives the measured hover thrust, and +1 is always cflib's 100 %."""
     mod = load_script("exec_rate", monkeypatch)
     controller, _, _, _ = fly(mod, tmp_path, steps=2)
-    hover_action = 2 * controller._hover_norm - 1          # ~ -0.03 with the 0.5-1.53 range of rate_hovering.py
+    hover_action = 2 * controller._hover_norm - 1          # ~ +0.10 with the 0.5-1.4087 range of rate_hovering.py
     assert controller._thrust_pct_from_action(hover_action) == pytest.approx(mod.HOVER_THRUST_PCT) == 77.0
     assert controller._thrust_pct_from_action(1.0) == 100.0
     assert controller._thrust_pct_from_action(-1.0) == pytest.approx(25.0)   # --min-thrust-pct default
@@ -605,11 +609,24 @@ def _module_constant(path, name):
 
 def test_exec_rate_thrust_range_matches_the_sim():
     """exec_rate.py maps the action over the range the policy was trained on."""
-    sim = os.path.join(HERE, "..", "source", "CrazyPlayGround", "CrazyPlayGround", "tasks", "direct", "hovering", "rate_hovering.py")
-    deploy = os.path.join(HERE, "..", "execution", "single_drone_exec", "hover", "exec_rate.py")
+    sim = os.path.join(PKG, "tasks", "direct", "hovering", "rate_hovering.py")
+    deploy = os.path.join(EXECUTION, "single_drone_exec", "hover", "exec_rate.py")
     assert _module_constant(deploy, "MIN_THRUST_SCALE") == _class_attribute(sim, "QuadcopterEnvCfg", "min_thrust_scale")
-    phys = load_config(os.path.join(PKG, "controllers", "crazyflie.yaml")).physics
-    sim_max = resolve_max_thrust_scale(
-        _class_attribute(sim, "QuadcopterEnvCfg", "max_thrust_scale"), phys.mass, phys.max_thrust
-    )
-    assert _module_constant(deploy, "MAX_THRUST_SCALE") == pytest.approx(sim_max, abs=1e-4)
+    assert _class_attribute(sim, "QuadcopterEnvCfg", "max_thrust_scale") is None  # derived from the yaml
+
+
+def test_thrust_params_come_from_the_drone_yaml():
+    assert load_thrust_params() == pytest.approx((0.0318, 0.4395, 1.4087), abs=1e-4)
+
+
+@pytest.mark.parametrize("path", THRUST_SCRIPTS)
+def test_deploy_scripts_use_the_yaml_thrust_range(path):
+    spec = importlib.util.spec_from_file_location("deploy_script", os.path.join(EXECUTION, path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mass, max_thrust, max_scale = load_thrust_params()
+    defaults = inspect.signature(mod.CrazyflieController.__init__).parameters
+    assert defaults["max_thrust_scale"].default == max_scale
+    if path.endswith("exec_att.py"):
+        assert defaults["mass_kg"].default == mass
+        assert defaults["max_thrust_N"].default == max_thrust

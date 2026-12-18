@@ -96,10 +96,10 @@ class CascadePIDController:
         Override any gain or limit.  See ``DEFAULT_GAINS`` / ``DEFAULT_LIMITS``
         for available keys.  Values from a YAML ``cascade_pid`` section can
         be passed directly.
-    max_thrust, arm_length, motor_tau_up, motor_tau_down, motor_thrust_min, motor_thrust2torque, motor_cmd_max, control_cmd_max : float
+    max_thrust, arm_length, motor_tau_up, motor_tau_down, motor_thrust_min, motor_thrust2torque, motor_cmd_max, control_cmd_max, thrust_setpoint_max : float
         Keyword-only, no defaults: ``drone.max_thrust`` [N, all 4 motors],
         ``drone.motor.{arm_length [m], tau_up [s], tau_down [s], thrust_min [N], thrust2torque [m]}`` and
-        ``drone.firmware.{motor_cmd_max, control_cmd_max}`` from crazyflie.yaml.
+        ``drone.firmware.{motor_cmd_max, control_cmd_max, thrust_setpoint_max}`` from crazyflie.yaml.
         ``from_drone_config`` passes them.
     """
 
@@ -121,6 +121,7 @@ class CascadePIDController:
         motor_thrust2torque: float,
         motor_cmd_max: float,
         control_cmd_max: float,
+        thrust_setpoint_max: float,
     ) -> None:
         self.dt      = float(dt)
         self.device  = torch.device(device)
@@ -217,6 +218,7 @@ class CascadePIDController:
         self.thrust_base_cmd     = float(params.get("thrust_base",  params.get("thrustBase",  DEFAULT_LIMITS["thrust_base"])))
         self.thrust_min_cmd      = float(params.get("thrust_min",   params.get("thrustMin",   DEFAULT_LIMITS["thrust_min"])))
         self.thrust_max_cmd      = float(params.get("thrust_max",   thrust_cmd_max))
+        self.thrust_setpoint_max = float(thrust_setpoint_max)  # [PWM]
         self._thrust_base_from_params = "thrust_base" in params or "thrustBase" in params
 
         # ── Motor chain (firmware mixer, cap, thrust map, motor lag) ─────────
@@ -291,7 +293,7 @@ class CascadePIDController:
                 "drone.motor (arm_length, tau_up, tau_down, thrust_min, thrust2torque) is required by the motor chain"
             )
         if phys.firmware is None:
-            raise ValueError("drone.firmware (motor_cmd_max, control_cmd_max) is required by the motor chain")
+            raise ValueError("drone.firmware (motor_cmd_max, control_cmd_max, thrust_setpoint_max) is required by the motor chain")
 
         ctrl = cls(
             dt=dt,
@@ -307,6 +309,7 @@ class CascadePIDController:
             motor_thrust2torque=phys.motor.thrust2torque,
             motor_cmd_max=phys.firmware.motor_cmd_max,
             control_cmd_max=phys.firmware.control_cmd_max,
+            thrust_setpoint_max=phys.firmware.thrust_setpoint_max,
         )
 
         # Mass sets the hover thrust (motor reset, thrust_base if not given).
@@ -523,6 +526,10 @@ class CascadePIDController:
         if ctx["update_att"]:
             self._update_rate_from_attitude(ctx["att_actual"])
 
+    def _direct_thrust(self, thrust_cmd) -> torch.Tensor:
+        """Direct collective command, ``(N, 1)``, capped as cflib's send_setpoint_manual does."""
+        return _as_tensor(thrust_cmd, self.device, torch.float32).view(-1, 1).clamp(0.0, self.thrust_setpoint_max)
+
     def _cmd_attitude(self, **ctx) -> None:
         if ctx["update_att"]:
             target_att = ctx["target_attitude"]
@@ -531,7 +538,7 @@ class CascadePIDController:
             att_des[..., 2:3] = ctx["yaw_sp"]
             self._att_sp = att_des
         if ctx["thrust_cmd"] is not None:
-            self._thrust_cmd = _as_tensor(ctx["thrust_cmd"], self.device, torch.float32).view(-1, 1)
+            self._thrust_cmd = self._direct_thrust(ctx["thrust_cmd"])
         self._update_rate_from_attitude(ctx["att_actual"])
 
     def _cmd_body_rate(self, **ctx) -> None:
@@ -542,7 +549,7 @@ class CascadePIDController:
                 _as_tensor(ctx["target_body_rates"], self.device, ctx["ang_vel"].dtype), ctx["ang_vel"]
             )
         if ctx["thrust_cmd"] is not None:
-            self._thrust_cmd = _as_tensor(ctx["thrust_cmd"], self.device, torch.float32).view(-1, 1)
+            self._thrust_cmd = self._direct_thrust(ctx["thrust_cmd"])
 
     def _update_rate_from_attitude(self, att_actual: torch.Tensor) -> None:
         att_error     = _wrap_angle_rad(self._att_sp - att_actual)

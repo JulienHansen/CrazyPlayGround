@@ -46,6 +46,8 @@ drone:
   firmware:
     motor_cmd_max:   65535 # motor command full scale, uint16 (power_distribution_quadrotor.c UINT16_MAX)
     control_cmd_max: 32767 # saturation of the roll/pitch/yaw control outputs, int16 (saturateSignedInt16)
+    # Raw max PWM is 65535, but the thrust setpoint is limited to 60000 to leave margin for differential thrust (roll/pitch/yaw corrections).
+    thrust_setpoint_max: 60000 # cflib send_setpoint_manual 100 %
 
 controllers:
 

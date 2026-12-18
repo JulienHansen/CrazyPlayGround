@@ -214,7 +214,7 @@ class AttTrackingEnvCfg(TrackingEnvCfg):
     max_roll_pitch: float = 30.0 * math.pi / 180.0   # rad
     max_yaw_rate: float = 90.0 * math.pi / 180.0     # rad/s
     min_thrust_scale: float = 0.5
-    max_thrust_scale: float | None = None  # fraction of hover thrust; None = drone.max_thrust / (m·g), the firmware cap (1.5387)
+    max_thrust_scale: float | None = None  # [m·g]; None = derived from crazyflie.yaml
 
 def check_cfg(cfg: TrackingEnvCfg):
     """Reject knob values that can't work. Called by the env constructor, after Hydra overrides.
@@ -305,7 +305,7 @@ class TrackingEnv(DirectRLEnv):
             self._yaw_rate_ref = torch.zeros(self.num_envs, 1, device=self.device)
             self._thrust_pwm   = torch.zeros(self.num_envs, 1, device=self.device)
             self._max_thrust_scale = resolve_max_thrust_scale(
-                self.cfg.max_thrust_scale, drone_cfg.physics.mass, drone_cfg.physics.max_thrust
+                self.cfg.max_thrust_scale, drone_cfg.physics.mass, drone_cfg.physics.max_setpoint_thrust
             )
             self._min_thrust = self.cfg.min_thrust_scale * self._hover_thrust
             self._max_thrust = self._max_thrust_scale * self._hover_thrust

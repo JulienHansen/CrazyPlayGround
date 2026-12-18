@@ -71,7 +71,7 @@ class QuadcopterEnvCfg(DirectRLEnvCfg):
     max_roll_pitch = 30.0 * math.pi / 180.0   # 30 deg max tilt
     max_yaw_rate   = 90.0 * math.pi / 180.0   # 90 deg/s max yaw rate
     min_thrust_scale = 0.5   # fraction of hover thrust
-    max_thrust_scale: float | None = None  # fraction of hover thrust; None = drone.max_thrust / (m·g), the firmware cap (1.5387)
+    max_thrust_scale: float | None = None  # [m·g]; None = derived from crazyflie.yaml
 
     ui_window_class_type = QuadcopterEnvWindow
 
@@ -148,7 +148,7 @@ class QuadcopterEnv(DirectRLEnv):
         self._hover_thrust = drone_cfg.physics.mass * 9.81
         self._min_thrust = self.cfg.min_thrust_scale * self._hover_thrust
         self._max_thrust_scale = resolve_max_thrust_scale(
-            self.cfg.max_thrust_scale, drone_cfg.physics.mass, drone_cfg.physics.max_thrust
+            self.cfg.max_thrust_scale, drone_cfg.physics.mass, drone_cfg.physics.max_setpoint_thrust
         )
         self._max_thrust = self._max_thrust_scale * self._hover_thrust
 
