@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+import types
 
 import pyarrow.parquet as pq
 import pytest
@@ -311,3 +312,51 @@ def test_declared_column_missing_fails_each_row_from_step_0(tmp_path, caplog):
     failures = [m for m in caplog.messages if m.startswith("Recorder failed at step")]
     assert failures == ["Recorder failed at step 0; skipping bad rows"]
     assert f"Recording {path} holds no rows" in caplog.messages
+
+
+def test_a_column_declared_twice_is_refused_before_the_flight(tmp_path):
+    """Regression: tracking obs columns named like the state's quat_* emptied a whole flight recording."""
+    path = tmp_path / "flight.parquet"
+    with pytest.raises(ValueError, match=r"declared twice: \['quat_w'\]"):
+        FlightRecorder(str(path), **{**FIELDS, "obs_fields": ["o0", "quat_w"]})
+    assert not path.exists()
+
+
+# ── Extra log blocks ───────────────────────────────────────────────────────────
+
+class _LogCf:
+    """A radio whose firmware knows only `toc`; `fire` delivers one packet to the block added last."""
+
+    def __init__(self, toc):
+        self.toc, self.logconf = toc, None
+        self.log = types.SimpleNamespace(add_config=self._add_config)
+
+    def _add_config(self, logconf):
+        for var in logconf.variables:
+            if var.name not in self.toc:
+                raise KeyError(f"Variable {var.name} not in TOC")
+        self.logconf = logconf
+
+    def fire(self, data):
+        self.logconf.data_received_cb.call(0, data, self.logconf)
+
+
+def _state_with_imu(monkeypatch, toc):
+    monkeypatch.setattr("common.flight_recorder.LogConfig.start", lambda logconf: None)
+    state = CrazyflieStateBase(torch.device("cpu"))
+    state.cf, state.current_imu = _LogCf(toc), [None, None]
+    return state
+
+
+def test_log_block_keeps_the_declared_order(monkeypatch):
+    state = _state_with_imu(monkeypatch, toc={"gyro.x", "acc.z"})
+    assert state.add_log_block("imu", ["gyro.x", "acc.z"], "current_imu")
+    state.cf.fire({"acc.z": 1.0, "gyro.x": 10.0})
+    assert state.current_imu == [10.0, 1.0]
+
+
+def test_log_block_the_firmware_lacks_leaves_the_attribute(monkeypatch, caplog):
+    state = _state_with_imu(monkeypatch, toc={"gyro.x"})
+    assert not state.add_log_block("imu", ["gyro.x", "acc.z"], "current_imu")
+    assert state.current_imu == [None, None]
+    assert any(m.startswith("Log block imu unavailable") for m in caplog.messages)
