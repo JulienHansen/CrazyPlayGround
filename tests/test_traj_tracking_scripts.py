@@ -369,7 +369,7 @@ def test_fast_descent_trips_before_the_floor(monkeypatch):
     _assert_flew_back(mod, cf, brake=[0.2, -0.1, z])
 
 
-@pytest.mark.parametrize("traj_type, xy", [("circle", 0.8), ("lemniscate", 1.5)])
+@pytest.mark.parametrize("traj_type, xy", [("circle", 1.5), ("lemniscate", 1.5)])
 def test_trajectory_lies_inside_the_fence(monkeypatch, traj_type, xy):
     """The scales the --traj-scale help names keep the flown waypoints REF_FENCE_MARGIN inside the fence."""
     mod = load_script(monkeypatch)
@@ -383,13 +383,14 @@ def test_trajectory_lies_inside_the_fence(monkeypatch, traj_type, xy):
     assert fence.breach(torch.tensor(fence.safe_hover_pos), torch.zeros(3)) is None
 
 
-def test_default_scale_is_refused_for_the_circle(monkeypatch):
-    """One TRAJ_SCALE for every shape: a 1.5 m circle would leave the y fence, so no flight starts."""
+def test_oversized_circle_is_refused(monkeypatch):
+    """The circle fits up to the fence's +y side (1.7 m) less the 0.2 m margin: 1.6 m starts no flight."""
     mod = load_script(monkeypatch)
-    error = mod.trajectory_limit_checks("circle", mod.TRAJ_SCALE)
-    assert error and "circle at scale [1.5, 1.5, 1.0] spans [-1.5, -1.5, 1.0]..[1.5, 1.5, 1.0] m" in error
+    too_wide = [1.6, 1.6, 1.0]
+    error = mod.trajectory_limit_checks("circle", too_wide)
+    assert error and "circle at scale [1.6, 1.6, 1.0] spans [-1.6, -1.6, 1.0]..[1.6, 1.6, 1.0] m" in error
     with pytest.raises(ValueError, match="closer than 0.2 m to ARENA_FENCE"):
-        mod.CrazyflieController(uri="fake", agent=FakeAgent(3), traj_type="circle")
+        mod.CrazyflieController(uri="fake", agent=FakeAgent(3), traj_type="circle", traj_scale=too_wide)
 
 
 def test_traj_scale_flag(tmp_path, monkeypatch, capsys):
@@ -406,7 +407,7 @@ def test_traj_scale_flag(tmp_path, monkeypatch, capsys):
         with pytest.raises(_StopBeforeFlight):
             mod.main()
         assert (made[-1]["traj_type"], made[-1]["traj_scale"]) == expected
-    for bad in (["--trajectory", "circle"], ["--traj-scale", "2.0"], ["--traj-scale", "0"]):
+    for bad in (["--trajectory", "circle", "--traj-scale", "1.6"], ["--traj-scale", "2.0"], ["--traj-scale", "0"]):
         monkeypatch.setattr(sys, "argv", ["exec_vel", "--checkpoint", ckpt] + bad)
         with pytest.raises(SystemExit):
             mod.main()

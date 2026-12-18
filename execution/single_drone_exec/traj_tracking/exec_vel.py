@@ -39,7 +39,7 @@ POS_VARIANCE_THRESHOLD = 0.5   # kalman variance [m²]
 TRAJ_TYPE      = "lemniscate"    # default shape; --trajectory overrides (keys of common.trajectories.TRAJECTORIES)
 TRAJ_SPEED     = 0.5             # [m/s]
 # Applied to every shape, as in training (traj_scale_range 1.5-3.0 m XY); --traj-scale overrides XY.
-# A unit circle is as wide in y as in x, so it fits ARENA_FENCE only up to --traj-scale 0.8.
+# The circle fits ARENA_FENCE up to --traj-scale 1.5 (+y side at 1.7 m).
 TRAJ_SCALE     = [1.5, 1.5, 1.0] # [m] X, Y and Z scale
 REF_FENCE_MARGIN = 0.2           # [m] the whole reference must stay this far inside ARENA_FENCE
 TRAJ_ORIGIN    = [0.0, 0.0, 1.0] # world-frame origin [m]; z = 1 m (TRAJ_C = 0: flat); policy sees only relative positions
@@ -475,7 +475,7 @@ def main():
     parser.add_argument("--traj-scale", type=float, default=TRAJ_SCALE[0], metavar="XY",
                         help=f"XY scale of the shape in m, the circle's radius (default: {TRAJ_SCALE[0]}; "
                              f"training sampled 1.5-3.0). The script refuses a reference that comes closer "
-                             f"than {REF_FENCE_MARGIN} m to the arena fence: the circle needs 0.8.")
+                             f"than {REF_FENCE_MARGIN} m to the arena fence: the circle fits up to 1.5.")
     parser.add_argument("--traj-speed", type=positive_float, default=TRAJ_SPEED, metavar="M_S",
                         help=f"Reference speed in m/s (default: {TRAJ_SPEED}).")
     args = parser.parse_args()
