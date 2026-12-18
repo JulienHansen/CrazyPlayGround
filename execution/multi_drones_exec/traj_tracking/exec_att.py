@@ -1,4 +1,5 @@
 import os
+import sys
 import math
 import time
 import threading
@@ -17,6 +18,11 @@ from skrl.models.torch import Model, GaussianMixin
 from skrl.agents.torch.ppo import PPO, PPO_CFG
 from skrl.resources.preprocessors.torch import RunningStandardScaler
 
+# Make the `common` package importable; appended so it cannot shadow installed modules.
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "single_drone_exec"))
+from common.trajectories import build_lap, interp_waypoints
+from common.utils import positive_float
+
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 logging.basicConfig(format="{asctime} [{levelname}] [{name}] {message}",
                     style="{", datefmt="%Y-%m-%d %H:%M:%S", level=logging.INFO)
@@ -27,7 +33,7 @@ POS_STALE_TIMEOUT_S    = 0.5   # max seconds without position callback
 POS_VARIANCE_THRESHOLD = 0.5   # kalman variance [m²]
 
 # ── Trajectory parameters (must match AttTrackingEnvCfg) ──────────────────────
-TRAJ_W         = 1.0             # angular speed multiplier
+TRAJ_SPEED     = 1.0             # [m/s]
 TRAJ_SCALE     = [2.0, 2.0, 1.0] # [m] XY and Z scale
 TRAJ_C         = 0.0             # lemniscate z-coupling parameter
 FUTURE_STEPS   = 4               # lookahead waypoints in observation
@@ -41,25 +47,12 @@ MAX_YAW_RATE     = 90.0   # deg/s
 
 # ── Trajectory utilities ───────────────────────────────────────────────────────
 
-def _lemniscate(t: float, c: float = 0.0):
-    """Lemniscate of Bernoulli. Returns unnormalised (unit-amplitude) x, y, z."""
-    denom = 1.0 + math.sin(t) ** 2
-    x = math.cos(t) / denom
-    y = math.sin(t) * math.cos(t) / denom
-    z = c * math.sin(2.0 * t)
-    return x, y, z
-
-
-def compute_waypoints_world(step: int, origin: torch.Tensor) -> torch.Tensor:
+def compute_waypoints_world(step: int, lap, speed: float, origin: torch.Tensor) -> torch.Tensor:
     """Compute FUTURE_STEPS lookahead waypoints in world frame for a given origin."""
-    scale = torch.tensor(TRAJ_SCALE, dtype=torch.float32, device=device)
-    pts = []
-    for k in range(1, FUTURE_STEPS + 1):
-        t_k = TRAJ_W * (step + k * TRAJ_STEP_SIZE) * CONTROL_DT
-        x, y, z = _lemniscate(t_k, c=TRAJ_C)
-        raw = torch.tensor([x, y, z], dtype=torch.float32, device=device)
-        pts.append(raw * scale + origin)
-    return torch.stack(pts, dim=0)
+    waypoints_w, length = lap
+    k = torch.arange(1, FUTURE_STEPS + 1, dtype=torch.float32, device=device)
+    distance = speed * (step + k * TRAJ_STEP_SIZE) * CONTROL_DT  # [4] m
+    return interp_waypoints(waypoints_w[None], length[None], distance[None])[0] + origin
 
 
 # ── Quaternion math ────────────────────────────────────────────────────────────
@@ -87,9 +80,9 @@ def quat_inv(q, eps=1e-9):
 
 def build_observation(step: int, pos: torch.Tensor, vel_w: torch.Tensor,
                       quat: torch.Tensor, ang_vel_b: torch.Tensor,
-                      origin: torch.Tensor) -> torch.Tensor:
+                      origin: torch.Tensor, lap, speed: float) -> torch.Tensor:
     """22-D obs: rpos_1..4 (12) | lin_vel_b (3) | ang_vel_b (3) | quat (4)."""
-    waypoints_w = compute_waypoints_world(step, origin)
+    waypoints_w = compute_waypoints_world(step, lap, speed, origin)
     rpos_list = []
     for i in range(FUTURE_STEPS):
         rpos_b = quat_apply(quat_inv(quat), waypoints_w[i] - pos)
@@ -130,12 +123,15 @@ class CrazyflieController:
                  mass_kg: float = 0.027,
                  max_thrust_N: float = 0.638,
                  min_thrust_scale: float = 0.5,
-                 max_thrust_scale: float = 1.8):
+                 max_thrust_scale: float = 1.8,
+                 traj_speed: float = TRAJ_SPEED):
         self.name   = name
         self.uri    = uri
         self.cf     = Crazyflie()
         self.agent  = agent
         self.origin = torch.tensor(origin, dtype=torch.float32, device=device)
+        self.lap    = tuple(t.to(device) for t in build_lap("lemniscate", TRAJ_SCALE, [0.0, 0.0, 0.0], c=TRAJ_C))
+        self.traj_speed = traj_speed  # m/s
         self.log    = logging.getLogger(f"CrazyflieRL.{name}")
 
         # Physics-based thrust mapping (mirrors single-drone exec_att.py)
@@ -331,7 +327,7 @@ class CrazyflieController:
                 quat = self.current_quat.clone()
                 ang  = self.current_ang_vel.clone()
 
-            obs = build_observation(step, pos, vel, quat, ang, self.origin)
+            obs = build_observation(step, pos, vel, quat, ang, self.origin, self.lap, self.traj_speed)
 
             with torch.no_grad():
                 _, outputs = self.agent.act(obs.unsqueeze(0), None, timestep=0, timesteps=1)
@@ -425,6 +421,8 @@ def main():
     parser.add_argument("--origin2", type=float, nargs=3, default=[1.0, 0.0, 1.5],
                         metavar=("X", "Y", "Z"),
                         help="Trajectory origin for drone 2 [m]")
+    parser.add_argument("--traj-speed", type=positive_float, default=TRAJ_SPEED, metavar="M_S",
+                        help=f"Reference speed in m/s (default: {TRAJ_SPEED}).")
     args = parser.parse_args()
 
     agent1 = load_agent(args.checkpoint1, device)
@@ -432,8 +430,10 @@ def main():
 
     cflib.crtp.init_drivers(enable_debug_driver=False)
 
-    c1 = CrazyflieController(name="cf1", uri=args.uri1, agent=agent1, origin=args.origin1)
-    c2 = CrazyflieController(name="cf2", uri=args.uri2, agent=agent2, origin=args.origin2)
+    c1 = CrazyflieController(name="cf1", uri=args.uri1, agent=agent1, origin=args.origin1,
+                             traj_speed=args.traj_speed)
+    c2 = CrazyflieController(name="cf2", uri=args.uri2, agent=agent2, origin=args.origin2,
+                             traj_speed=args.traj_speed)
 
     try:
         c1.start()

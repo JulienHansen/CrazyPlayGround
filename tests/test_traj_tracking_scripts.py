@@ -375,8 +375,9 @@ def test_trajectory_lies_inside_the_fence(monkeypatch, traj_type, xy):
     mod = load_script(monkeypatch)
     scale = [xy, xy, mod.TRAJ_SCALE[2]]
     assert mod.trajectory_limit_checks(traj_type, scale) is None
-    period = round(2 * math.pi / (mod.TRAJ_W * mod.CONTROL_DT))
-    pts = torch.cat([mod.compute_waypoints_world(step, traj_type, scale) for step in range(0, period, 10)])
+    lap = mod.build_lap(traj_type, scale, mod.TRAJ_ORIGIN, c=mod.TRAJ_C)
+    period = round(lap[1].item() / (mod.TRAJ_SPEED * mod.CONTROL_DT))
+    pts = torch.cat([mod.compute_waypoints_world(step, lap, mod.TRAJ_SPEED) for step in range(0, period, 10)])
     fence, margin = mod.ARENA_FENCE, mod.REF_FENCE_MARGIN - 1e-6
     assert (pts >= torch.tensor(fence.lo) + margin).all() and (pts <= torch.tensor(fence.hi) - margin).all()
     assert fence.breach(torch.tensor(fence.safe_hover_pos), torch.zeros(3)) is None
@@ -413,8 +414,8 @@ def test_traj_scale_flag(tmp_path, monkeypatch, capsys):
     assert "closer than 0.2 m to ARENA_FENCE" in capsys.readouterr().err
 
 
-def test_shapes_match_training(monkeypatch):
-    """common/trajectories.py copies the training shapes, which cannot be imported without Isaac Lab."""
+def load_training_trajectories(monkeypatch):
+    """The training module, importable without Isaac Lab once its quat_apply import is stubbed."""
     for name in ("isaaclab", "isaaclab.utils"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "isaaclab.utils.math", types.SimpleNamespace(quat_apply=None))
@@ -423,6 +424,12 @@ def test_shapes_match_training(monkeypatch):
     spec = importlib.util.spec_from_file_location("training_trajectories", path)
     training = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(training)
+    return training
+
+
+def test_shapes_match_training(monkeypatch):
+    """common/trajectories.py copies the training shapes, which cannot be imported without Isaac Lab."""
+    training = load_training_trajectories(monkeypatch)
     mod = load_script(monkeypatch)
     deployed = sys.modules["common.trajectories"]
     t = torch.linspace(0.0, 4.0 * math.pi, 101)
@@ -430,3 +437,24 @@ def test_shapes_match_training(monkeypatch):
         assert torch.equal(fn(t), training.TRAJECTORIES[name](t)), name
     assert torch.equal(deployed.lemniscate(t, c=0.3), training.lemniscate(t, c=0.3))
     assert set(mod.TRAJECTORIES) == set(deployed.TRAJECTORIES)
+
+
+@pytest.mark.parametrize("traj_type", ["lemniscate", "circle"])
+def test_waypoints_match_tracking_env(monkeypatch, traj_type):
+    """The copied helpers give TrackingEnv's lap, and the waypoints follow its _compute_traj formula."""
+    training = load_training_trajectories(monkeypatch)
+    mod = load_script(monkeypatch)
+    deployed = sys.modules["common.trajectories"]
+    scale, origin, speed, k = [0.8, 0.8, 1.0], mod.TRAJ_ORIGIN, 0.75, 256
+    t = torch.linspace(0.0, 2.0 * math.pi, 4 * k + 1)                            # _build_traj_waypoints, t0 = 0
+    dense = (training.TRAJECTORIES[traj_type](t) * torch.tensor(scale) + torch.tensor(origin))[None]
+    wps, length = training.resample_by_arc_length(dense, k)
+    assert all(map(torch.equal, deployed.resample_by_arc_length(dense, k), (wps, length)))
+    distance = torch.linspace(0.0, 3.0 * length.item(), 50)[None]
+    assert torch.equal(deployed.interp_waypoints(wps, length, distance), training.interp_waypoints(wps, length, distance))
+
+    lap = mod.build_lap(traj_type, scale, origin)
+    dt, offsets = 0.002 * 5, 5.0 * torch.arange(1, 5).float()                    # sim.dt * decimation, traj_step_size
+    for step in (0, 1, 137, 2000):                                               # 2000: past a lap
+        expected = training.interp_waypoints(wps, length, (speed * (step + offsets) * dt)[None])[0]
+        assert torch.allclose(mod.compute_waypoints_world(step, lap, speed), expected, atol=1e-5), step
