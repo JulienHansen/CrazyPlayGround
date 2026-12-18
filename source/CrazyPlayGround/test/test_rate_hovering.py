@@ -558,8 +558,8 @@ def test_action_rate_penalises_commanded_action(d):
 
 
 def near_hover(env) -> torch.Tensor:
-    """Zero rates and the thrust action of m*g (a = 0 is a 1.02 m*g climb)."""
-    a_hover = 2.0 * (env._hover_thrust - env._min_thrust) / (env._max_thrust - env._min_thrust) - 1.0  # ~-0.037
+    """Zero rates and the thrust action of m*g (a = 0 is a 0.95 m*g sink)."""
+    a_hover = 2.0 * (env._hover_thrust - env._min_thrust) / (env._max_thrust - env._min_thrust) - 1.0  # ~+0.10
     return torch.tensor([0.0, 0.0, 0.0, a_hover], device=env.device).repeat(env.num_envs, 1)
 
 

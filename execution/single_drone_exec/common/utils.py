@@ -3,11 +3,24 @@ import logging
 import math
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
 import torch
+
+_PKG = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "source", "CrazyPlayGround", "CrazyPlayGround"))
+sys.path.append(_PKG)  # `controllers` alone: the CrazyPlayGround package needs Isaac Lab
+from controllers import load_config, resolve_max_thrust_scale  # noqa: E402
+
+DRONE_YAML = os.path.join(_PKG, "controllers", "crazyflie.yaml")
+
+
+def load_thrust_params() -> Tuple[float, float, float]:
+    """Mass [kg], thrust at cflib's 100 % [N] and max thrust scale [m·g], from crazyflie.yaml."""
+    phys = load_config(DRONE_YAML).physics
+    return phys.mass, phys.max_setpoint_thrust, resolve_max_thrust_scale(None, phys.mass, phys.max_setpoint_thrust)
 
 
 def hand_over_and_land(cf, duration: float = 2.0) -> None:

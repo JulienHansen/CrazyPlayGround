@@ -174,12 +174,22 @@ def test_bad_speed_max_is_rejected(tmp_path):
         load_config(bad)
 
 
-def test_max_thrust_scale_derived_from_cap():
+def test_bad_thrust_setpoint_max_is_rejected(tmp_path):
+    bad = tmp_path / "bad.yaml"
+    with open(YAML, encoding="utf-8") as f:
+        bad.write_text(f.read().replace("thrust_setpoint_max: 60000", "thrust_setpoint_max: 70000"))
+    with pytest.raises(ValueError, match="thrust_setpoint_max"):
+        load_config(bad)
+
+
+def test_max_thrust_scale_derived_from_setpoint_cap():
     phys = load_config(YAML).physics
-    assert resolve_max_thrust_scale(None, phys.mass, phys.max_thrust) == pytest.approx(1.5387, abs=1e-4)
-    assert resolve_max_thrust_scale(1.2, phys.mass, phys.max_thrust) == 1.2
+    assert phys.firmware.thrust_setpoint_max == 60000.0
+    assert phys.max_setpoint_thrust == pytest.approx(0.48 * 60000 / 65535)
+    assert resolve_max_thrust_scale(None, phys.mass, phys.max_setpoint_thrust) == pytest.approx(1.4087, abs=1e-4)
+    assert resolve_max_thrust_scale(1.2, phys.mass, phys.max_setpoint_thrust) == 1.2
     with pytest.raises(ValueError, match="max_thrust_scale"):
-        resolve_max_thrust_scale(1.8, phys.mass, phys.max_thrust)
+        resolve_max_thrust_scale(1.5, phys.mass, phys.max_setpoint_thrust)
 
 
 def test_set_motor_tau_down_defaults_to_up():
@@ -228,6 +238,25 @@ def test_controller_units_and_hover_reset():
     )
     assert torch.allclose(thrust, torch.full((2, 1), mg), rtol=1e-3)
     assert torch.allclose(moment, torch.zeros(2, 3), atol=1e-6)
+
+
+@pytest.mark.parametrize("level, target", [("body_rate", "target_body_rates"), ("attitude", "target_attitude")])
+@pytest.mark.parametrize("sent_pwm, applied_pwm", [(65535.0, 60000.0), (30000.0, 30000.0), (-5.0, 0.0)])
+def test_direct_thrust_command_is_capped(level, target, sent_pwm, applied_pwm):
+    ctrl = controller()
+    ctrl.set_motor_tau(0.0)
+    thrust, _ = ctrl(root_state(torch.zeros(1, 3)), **{target: torch.zeros(1, 3)},
+                     thrust_cmd=torch.tensor([[sent_pwm]]), command_level=level, body_rates_in_body_frame=True)
+    assert thrust.item() == pytest.approx(applied_pwm * ctrl.thrust_cmd_scale, rel=1e-4)
+
+
+def test_velocity_loop_keeps_the_full_pwm_range():
+    """The firmware velocity PID clamps at UINT16_MAX, not at cflib's 60000."""
+    ctrl = controller()
+    ctrl.set_motor_tau(0.0)
+    thrust, _ = ctrl(root_state(torch.zeros(1, 3)), target_vel=torch.tensor([[0.0, 0.0, 2.0]]),
+                     command_level="velocity", body_rates_in_body_frame=True)
+    assert thrust.item() == pytest.approx(0.48, rel=1e-4)
 
 
 def roll_step(tau, rate_sp=1.0, duration=0.5, substeps=20):

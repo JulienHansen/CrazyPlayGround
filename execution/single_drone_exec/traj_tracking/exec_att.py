@@ -1,5 +1,6 @@
 import os
 import math
+import sys
 import time
 import threading
 import argparse
@@ -13,6 +14,10 @@ import cflib.crtp
 from cflib.crazyflie import Crazyflie
 from cflib.crazyflie.log import LogConfig
 
+# Make the `common` package importable; appended so it cannot shadow installed modules.
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common.utils import load_thrust_params
+
 from skrl.models.torch import Model, GaussianMixin
 from skrl.agents.torch.ppo import PPO, PPO_CFG
 from skrl.resources.preprocessors.torch import RunningStandardScaler
@@ -25,6 +30,10 @@ logger = logging.getLogger("CrazyflieRL")
 # ── Safety thresholds ──────────────────────────────────────────────────────────
 POS_STALE_TIMEOUT_S    = 0.5   # max seconds without position callback
 POS_VARIANCE_THRESHOLD = 0.5   # kalman variance [m²]
+
+# ── Thrust mapping, from crazyflie.yaml ───────────────────────────────────────
+# Raw max PWM is 65535, but the thrust setpoint is limited to 60000 to leave margin for differential thrust (roll/pitch/yaw corrections).
+MASS_KG, MAX_THRUST_N, MAX_THRUST_SCALE = load_thrust_params()  # [kg], [N], [m·g]
 
 # ── Trajectory parameters (must match AttTrackingEnvCfg) ──────────────────────
 TRAJ_W         = 1.0             # angular speed multiplier
@@ -138,10 +147,10 @@ class CrazyflieController:
     """Runs a trained trajectory-tracking attitude-control RL agent on the Crazyflie."""
 
     def __init__(self, uri: str, agent: PPO,
-                 mass_kg: float = 0.027,
-                 max_thrust_N: float = 0.638,
+                 mass_kg: float = MASS_KG,
+                 max_thrust_N: float = MAX_THRUST_N,
                  min_thrust_scale: float = 0.5,
-                 max_thrust_scale: float = 1.8):
+                 max_thrust_scale: float = MAX_THRUST_SCALE):
         self.uri   = uri
         self.cf    = Crazyflie()
         self.agent = agent
@@ -411,13 +420,13 @@ def main():
                         help="Path to the trained model checkpoint")
     parser.add_argument("--uri", type=str, default="radio://0/40/2M/E7E7E7E7E1",
                         help="Crazyflie radio URI")
-    parser.add_argument("--mass-kg", type=float, default=0.027,
+    parser.add_argument("--mass-kg", type=float, default=MASS_KG,
                         help="Drone mass (kg). Must match the sim cfg used for training.")
-    parser.add_argument("--max-thrust-N", type=float, default=0.638,
-                        help="Max total thrust (N, sum of 4 motors). Must match sim cfg.")
+    parser.add_argument("--max-thrust-N", type=float, default=MAX_THRUST_N,
+                        help="Total thrust of the 4 motors at cflib's 100 %% [N]. Must match sim cfg.")
     parser.add_argument("--min-thrust-scale", type=float, default=0.5,
                         help="Min thrust scale factor of m·g (AttTrackingEnvCfg).")
-    parser.add_argument("--max-thrust-scale", type=float, default=1.8,
+    parser.add_argument("--max-thrust-scale", type=float, default=MAX_THRUST_SCALE,
                         help="Max thrust scale factor of m·g (AttTrackingEnvCfg).")
     args = parser.parse_args()
 

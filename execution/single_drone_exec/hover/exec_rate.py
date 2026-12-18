@@ -21,7 +21,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.flight_recorder import CrazyflieStateBase
 from common.utils import (emergency_land, land_once, quat_apply, quat_inv, wait_until,
                           add_run_args, positive_int, nonnegative_int, resolve_obs_hist,
-                          takeoff_unless_landing, wait_while_flight_continues)
+                          takeoff_unless_landing, wait_while_flight_continues, load_thrust_params)
 
 # skrl imports
 from skrl.models.torch import Model, GaussianMixin
@@ -48,7 +48,7 @@ ACTION_DIM = 4     # roll/pitch/yaw rate, thrust; each in [-1, 1]
 HOVER_THRUST_PCT = 77.0  # measured: steady hover (vz ~ 0, ~50000 PWM) of the 2026-11-23 rate_dr_01 flights
 # Thrust action range, as fractions of hover thrust: must match rate_hovering.py QuadcopterEnvCfg.
 MIN_THRUST_SCALE = 0.5
-MAX_THRUST_SCALE = 1.5387  # drone.max_thrust / (m·g) of crazyflie.yaml, the sim default; 1.8 for policies trained before #103
+_, _, MAX_THRUST_SCALE = load_thrust_params()  # [m·g]
 
 # ── Control loop ─────────────────────────────────────────────────────────────
 CONTROL_INTERVAL_S = 0.01  # 100 Hz control loop
@@ -401,7 +401,7 @@ class CrazyflieController(CrazyflieStateBase):
                 pitch_rate = action[1].item() * MAX_BODY_RATE_DEG_S
                 yaw_rate   = action[2].item() * MAX_BODY_RATE_DEG_S
 
-                # Thrust: piecewise-linear, anchored so the policy's hover action (a[3] ≈ -0.04) gives hover_thrust_pct
+                # Thrust: piecewise-linear, anchored so the policy's hover action (a[3] ≈ +0.10) gives hover_thrust_pct
                 thrust_pct = self._thrust_pct_from_action(action[3].item())
 
                 # Rate mode (rate=True): roll/pitch/yaw in deg/s, thrust in [0, 100] %.

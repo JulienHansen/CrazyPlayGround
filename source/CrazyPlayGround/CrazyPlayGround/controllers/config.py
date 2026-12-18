@@ -125,34 +125,35 @@ def resolve_max_thrust_scale(scale: float | None, mass: float, max_thrust: float
     """Return the max-thrust fraction of hover thrust used by the attitude/rate action maps.
 
     Args:
-        scale: Value from the env cfg; None derives it from the firmware cap.
+        scale: Value from the env cfg; None derives it from the thrust setpoint cap.
         mass: Drone mass [kg] (``drone.mass``).
-        max_thrust: Total thrust cap of the 4 motors [N] (``drone.max_thrust``).
+        max_thrust: Total thrust at the top of a direct thrust setpoint [N] (``physics.max_setpoint_thrust``).
         g: Gravity [m/s²].
 
     Returns:
-        ``max_thrust / (mass · g)`` when ``scale`` is None (1.5387 for the CF2.1), else ``scale``.
+        ``max_thrust / (mass · g)`` when ``scale`` is None (1.4087 for the CF2.1), else ``scale``.
 
     Raises:
         ValueError: If ``scale · mass · g`` exceeds ``max_thrust``: the top of the action range
-            would ask for thrust the motors cannot give.
+            would ask for more than the thrust setpoint allows.
     """
     hover_thrust = mass * g
     if scale is None:
         return max_thrust / hover_thrust
     if scale * hover_thrust > max_thrust * (1.0 + 1e-6):
         raise ValueError(
-            f"max_thrust_scale={scale} asks for {scale * hover_thrust:.4f} N, above drone.max_thrust "
-            f"{max_thrust} N (max scale {max_thrust / hover_thrust:.4f}); use None to derive it"
+            f"max_thrust_scale={scale} asks for {scale * hover_thrust:.4f} N, above the thrust setpoint cap "
+            f"{max_thrust:.4f} N (max scale {max_thrust / hover_thrust:.4f}); use None to derive it"
         )
     return float(scale)
 
 
 @dataclass
 class FirmwareConfig:
-    """Firmware integer formats (``drone.firmware`` in the YAML), used by the motor chain."""
-    motor_cmd_max:   float  # motor command full scale (uint16)
-    control_cmd_max: float  # saturation of the roll/pitch/yaw control outputs (int16)
+    """Firmware command formats and limits (``drone.firmware`` in the YAML)."""
+    motor_cmd_max:       float  # one motor, after the mixer (uint16)
+    control_cmd_max:     float  # roll/pitch/yaw corrections, before the mixer (int16)
+    thrust_setpoint_max: float  # collective thrust setpoint, before the mixer (cflib's 100 %)
 
 
 @dataclass
@@ -163,6 +164,10 @@ class DronePhysicsConfig:
     max_thrust: float   # Total maximum thrust (all motors combined) [N]
     motor: Optional[MotorConfig] = field(default=None)
     firmware: Optional[FirmwareConfig] = field(default=None)
+
+    @property
+    def max_setpoint_thrust(self) -> float:  # [N]
+        return self.max_thrust * self.firmware.thrust_setpoint_max / self.firmware.motor_cmd_max
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +258,13 @@ def load_config(path: str | Path) -> DroneConfig:
         firmware = FirmwareConfig(
             motor_cmd_max=float(firmware_raw["motor_cmd_max"]),
             control_cmd_max=float(firmware_raw["control_cmd_max"]),
+            thrust_setpoint_max=float(firmware_raw["thrust_setpoint_max"]),
         )
+        if not 0.0 < firmware.thrust_setpoint_max <= firmware.motor_cmd_max:
+            raise ValueError(
+                f"drone.firmware.thrust_setpoint_max must be in (0, {firmware.motor_cmd_max}], "
+                f"got {firmware.thrust_setpoint_max}"
+            )
     physics = DronePhysicsConfig(
         name=str(d["name"]),
         mass=float(d["mass"]),

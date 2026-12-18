@@ -41,7 +41,8 @@ filters D only, 20 Hz), Kalman estimator, 1 kHz thrust update, arming, rotor dra
 
 All parameters live in `crazyflie.yaml`: `drone.mass`, `drone.max_thrust`, `drone.motor` (`arm_length`,
 `tau_up`, `tau_down`, `thrust_min`, `thrust2torque`, `rpm2thrust`, `speed_max`) and `drone.firmware`
-(`motor_cmd_max` 65535, `control_cmd_max` 32767, the firmware's uint16/int16 formats), with no
+(`motor_cmd_max` 65535, `control_cmd_max` 32767, the firmware's uint16/int16 formats,
+`thrust_setpoint_max` 60000, cflib's 100 %), with no
 defaults in the code. `load_config` checks that `rpm2thrust` gives `max_thrust/4` at `speed_max`
 (within 1 %). None are identified on our drones:
 
@@ -61,5 +62,5 @@ defaults in the code. `load_config` checks that `rpm2thrust` gives `max_thrust/4
 
 The yaml mass drives the controller; the PhysX body mass is set to it by the `set_total_mass` startup
 event (`tasks/direct/crazyflie_events.py`), which scales every body's mass and inertia of the USD.
-In the attitude/rate envs, `max_thrust_scale = None` (default) is `max_thrust/(m·g)` = 1.5387, the
-firmware cap; a larger value set by hand is rejected.
+In the attitude/rate envs, `max_thrust_scale = None` (default) is the thrust at `thrust_setpoint_max` over
+`m·g` = 1.4087; a larger value set by hand is rejected.

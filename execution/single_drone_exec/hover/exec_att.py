@@ -15,7 +15,7 @@ from cflib.crazyflie import Crazyflie
 # Make the `common` package importable; appended so it cannot shadow installed modules.
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.flight_recorder import CrazyflieStateBase
-from common.utils import (emergency_land, land_once, quat_apply, quat_inv, wait_until, add_run_args)
+from common.utils import (emergency_land, land_once, quat_apply, quat_inv, wait_until, add_run_args, load_thrust_params)
 
 # skrl imports
 from skrl.models.torch import Model, GaussianMixin
@@ -37,6 +37,10 @@ target_pos = None  # initialized in control_loop after takeoff
 # ── Safety thresholds ────────────────────────────────────────────────────────
 POS_STALE_TIMEOUT_S    = 0.5   # max seconds without a position callback before emergency land
 POS_VARIANCE_THRESHOLD = 0.5   # kalman position variance [m²] above which tracking is unreliable
+
+# ── Thrust mapping, from crazyflie.yaml ───────────────────────────────────────
+# Raw max PWM is 65535, but the thrust setpoint is limited to 60000 to leave margin for differential thrust (roll/pitch/yaw corrections).
+MASS_KG, MAX_THRUST_N, MAX_THRUST_SCALE = load_thrust_params()  # [kg], [N], [m·g]
 
 # [Policy class identical to exec_vel.py — same architecture with act_space=4]
 
@@ -73,7 +77,7 @@ class CrazyflieController(CrazyflieStateBase):
         norm     = (a[3] + 1) / 2
         thrust_N = m * g * (min_scale + (max_scale - min_scale) * norm)
         thrust_% = 100 * thrust_N / max_thrust_N
-    Hover lands at ``a[3] ≈ -0.23`` (with 0.5/1.8 scaling), not a=0.
+    Hover lands at ``a[3] ≈ +0.10``, not a=0.
     """
     def __init__(
         self,
@@ -81,10 +85,10 @@ class CrazyflieController(CrazyflieStateBase):
         agent: PPO,
         run_args,
         initial_target=None,
-        mass_kg: float = 0.027,
-        max_thrust_N: float = 0.638,
+        mass_kg: float = MASS_KG,
+        max_thrust_N: float = MAX_THRUST_N,
         min_thrust_scale: float = 0.5,
-        max_thrust_scale: float = 1.8,
+        max_thrust_scale: float = MAX_THRUST_SCALE,
     ):
         super().__init__(device)
         self.uri = uri
@@ -282,13 +286,13 @@ def main():
     parser = argparse.ArgumentParser(description="Run a trained SKRL PPO agent on a Crazyflie drone.")
     parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--uri", type=str, default="radio://0/80/2M/E7E7E7E7E8")
-    parser.add_argument("--mass-kg", type=float, default=0.027,
+    parser.add_argument("--mass-kg", type=float, default=MASS_KG,
                         help="Drone mass in kg (must match drone.mass in crazyflie.yaml).")
-    parser.add_argument("--max-thrust-N", type=float, default=0.638,
-                        help="Total static thrust of all 4 motors in N (drone.max_thrust).")
+    parser.add_argument("--max-thrust-N", type=float, default=MAX_THRUST_N,
+                        help="Total thrust of the 4 motors at cflib's 100 %% [N].")
     parser.add_argument("--min-thrust-scale", type=float, default=0.5,
                         help="Lower bound of thrust action, as fraction of hover weight.")
-    parser.add_argument("--max-thrust-scale", type=float, default=1.8,
+    parser.add_argument("--max-thrust-scale", type=float, default=MAX_THRUST_SCALE,
                         help="Upper bound of thrust action, as fraction of hover weight.")
     parser.add_argument("--target", type=float, nargs=3, default=None,
                         help="Initial target [x, y, z] in world frame. If not set, hovers above takeoff pos.")
