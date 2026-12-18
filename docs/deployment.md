@@ -67,6 +67,7 @@ python exec_vel.py --checkpoint logs/skrl/<dir>/<run>/checkpoints/best_agent.pt 
 - A policy trained with history (`obs_input_hist` K frames, `action_input_hist` M past actions) gets the same input as in the env: the last K 22-D frames, oldest first and primed with copies of the first, then the last M commanded actions. K and M are read from the run's `params/env.yaml`, next to `checkpoints/`.
 - `--obs-input-hist K` / `--action-input-hist M` are only needed for a checkpoint copied out of its run; a flag that disagrees with `env.yaml` is an error. If `env.yaml` lacks one of the two knobs, it takes its default (K=1, M=0) with a warning.
 - `--takeoff-height` must lie within the arena heights `ARENA_MIN_HEIGHT_M`–`ARENA_MAX_HEIGHT_M` (`common/utils.py`), the same bounds as the arena fence.
+- `--traj-speed` sets the constant reference speed in m/s; keep it within the run's `traj_speed_range`.
 - The two-drone script (`execution/multi_drones_exec/traj_tracking/exec_vel.py`) still takes only policies trained without history (22-D input).
 
 ## Multi-drone execution

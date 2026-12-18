@@ -20,9 +20,9 @@ from skrl.resources.preprocessors.torch import RunningStandardScaler
 
 # Make the `common` package importable; appended so it cannot shadow installed modules.
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from common.trajectories import TRAJECTORIES, reference_w
+from common.trajectories import TRAJECTORIES, build_lap, interp_waypoints, reference_w
 from common.utils import (ARENA_FENCE, ARENA_MAX_HEIGHT_M, ARENA_MIN_HEIGHT_M, emergency_land,
-                          fly_back_and_land, go_to_unless_landing, land_once, positive_int,
+                          fly_back_and_land, go_to_unless_landing, land_once, positive_float, positive_int,
                           nonnegative_int, resolve_obs_hist, takeoff_unless_landing,
                           wait_while_flight_continues)
 
@@ -37,7 +37,7 @@ POS_VARIANCE_THRESHOLD = 0.5   # kalman variance [m²]
 
 # ── Trajectory parameters (within VelTrackingEnvCfg's randomisation ranges) ───
 TRAJ_TYPE      = "lemniscate"    # default shape; --trajectory overrides (keys of common.trajectories.TRAJECTORIES)
-TRAJ_W         = 0.5             # speed multiplier
+TRAJ_SPEED     = 0.5             # [m/s]
 # Applied to every shape, as in training (traj_scale_range 1.5-3.0 m XY); --traj-scale overrides XY.
 # A unit circle is as wide in y as in x, so it fits ARENA_FENCE only up to --traj-scale 0.8.
 TRAJ_SCALE     = [1.5, 1.5, 1.0] # [m] X, Y and Z scale
@@ -59,11 +59,6 @@ ACT_DIM      = 3                      # vx, vy, vz in [-1, 1]
 
 
 # ── Trajectory utilities ───────────────────────────────────────────────────────
-
-def _traj_point_world(t: torch.Tensor, traj_type: str, scale) -> torch.Tensor:
-    """Reference at trajectory time t (rad), as TrackingEnv._compute_traj: (..., 3) world frame, m."""
-    return reference_w(t, traj_type, scale, TRAJ_ORIGIN, c=TRAJ_C)
-
 
 def trajectory_limit_checks(traj_type: str, scale) -> Optional[str]:
     """Pre-flight check: the whole reference path stays REF_FENCE_MARGIN inside ARENA_FENCE.
@@ -93,10 +88,10 @@ def trajectory_start_world(traj_type: str = TRAJ_TYPE, scale=TRAJ_SCALE) -> torc
     Returns:
         (3,) world frame, m.
     """
-    return _traj_point_world(torch.tensor(0.0, device=device), traj_type, scale)
+    return reference_w(torch.tensor(0.0, device=device), traj_type, scale, TRAJ_ORIGIN, c=TRAJ_C)
 
 
-def compute_waypoints_world(step: int, traj_type: str = TRAJ_TYPE, scale=TRAJ_SCALE) -> torch.Tensor:
+def compute_waypoints_world(step: int, lap, speed: float) -> torch.Tensor:
     """Compute FUTURE_STEPS lookahead waypoints in world frame.
 
     Uses the same formula as TrackingEnv._compute_traj (fixed params, no env offset).
@@ -104,8 +99,10 @@ def compute_waypoints_world(step: int, traj_type: str = TRAJ_TYPE, scale=TRAJ_SC
     Returns:
         Tensor [FUTURE_STEPS, 3]
     """
+    waypoints_w, length = lap
     k = torch.arange(1, FUTURE_STEPS + 1, dtype=torch.float32, device=device)
-    return _traj_point_world(TRAJ_W * (step + k * TRAJ_STEP_SIZE) * CONTROL_DT, traj_type, scale)  # [4, 3]
+    distance = speed * (step + k * TRAJ_STEP_SIZE) * CONTROL_DT  # [4] m
+    return interp_waypoints(waypoints_w[None], length[None], distance[None])[0]
 
 
 # ── Quaternion math ────────────────────────────────────────────────────────────
@@ -133,12 +130,12 @@ def quat_inv(q, eps=1e-9):
 
 def build_observation(step: int, pos: torch.Tensor, vel_w: torch.Tensor,
                       quat: torch.Tensor, ang_vel_b: torch.Tensor,
-                      traj_type: str = TRAJ_TYPE, traj_scale=TRAJ_SCALE) -> torch.Tensor:
+                      lap, speed: float) -> torch.Tensor:
     """Build one 22-D frame (OBS_STEP_DIM) matching TrackingEnv._get_observations().
 
     Layout: rpos_1..4 (3×4=12) | lin_vel_b (3) | ang_vel_b (3) | quat (4) = 22
     """
-    waypoints_w = compute_waypoints_world(step, traj_type, traj_scale)  # [4, 3]
+    waypoints_w = compute_waypoints_world(step, lap, speed)  # [4, 3]
     rpos_list = []
     for i in range(FUTURE_STEPS):
         rpos_b = quat_apply(quat_inv(quat), waypoints_w[i] - pos)
@@ -180,13 +177,15 @@ class CrazyflieController:
 
     def __init__(self, uri: str, agent: PPO, obs_input_hist: int = 1, action_input_hist: int = 0,
                  takeoff_height: Optional[float] = None, traj_type: str = TRAJ_TYPE,
-                 traj_scale=TRAJ_SCALE):
+                 traj_scale=TRAJ_SCALE, traj_speed: float = TRAJ_SPEED):
         error = trajectory_limit_checks(traj_type, traj_scale)
         if error:
             raise ValueError(error)
         self.uri   = uri
         self.traj_type = traj_type
         self.traj_scale = list(traj_scale)  # (x, y, z), m
+        self.traj_speed = traj_speed        # m/s
+        self.lap = tuple(t.to(device) for t in build_lap(traj_type, self.traj_scale, TRAJ_ORIGIN, c=TRAJ_C))
         self.cf    = Crazyflie()
         self.agent = agent
         self.k, self.m = obs_input_hist, action_input_hist  # frames K, past actions M (see resolve_obs_hist)
@@ -393,7 +392,7 @@ class CrazyflieController:
                 fly_back_and_land(self, ARENA_FENCE, breach, pos, POS_STALE_TIMEOUT_S)
                 break
 
-            obs = build_observation(step, pos, vel, quat, ang, self.traj_type, self.traj_scale)
+            obs = build_observation(step, pos, vel, quat, ang, self.lap, self.traj_speed)
             window = obs.expand(self.k, -1) if window is None else torch.cat([window[1:], obs[None]])
             policy_input = torch.cat([window.flatten(), act_hist.flatten()])
 
@@ -477,6 +476,8 @@ def main():
                         help=f"XY scale of the shape in m, the circle's radius (default: {TRAJ_SCALE[0]}; "
                              f"training sampled 1.5-3.0). The script refuses a reference that comes closer "
                              f"than {REF_FENCE_MARGIN} m to the arena fence: the circle needs 0.8.")
+    parser.add_argument("--traj-speed", type=positive_float, default=TRAJ_SPEED, metavar="M_S",
+                        help=f"Reference speed in m/s (default: {TRAJ_SPEED}).")
     args = parser.parse_args()
     if args.takeoff_height is not None and not ARENA_MIN_HEIGHT_M <= args.takeoff_height <= ARENA_MAX_HEIGHT_M:
         parser.error(f"--takeoff-height must be within the arena fence, between {ARENA_MIN_HEIGHT_M} m and "
@@ -495,7 +496,7 @@ def main():
     agent = load_agent(args.checkpoint, device, OBS_STEP_DIM * k + ACT_DIM * m)
     controller = CrazyflieController(uri=args.uri, agent=agent, obs_input_hist=k, action_input_hist=m,
                                      takeoff_height=args.takeoff_height, traj_type=args.trajectory,
-                                     traj_scale=traj_scale)
+                                     traj_scale=traj_scale, traj_speed=args.traj_speed)
 
     try:
         controller.start()
