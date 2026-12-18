@@ -328,6 +328,7 @@ def main():
         print("[ERROR] No input method available, exiting")
         env.close()
         return
+    handler.hover_thrust = 1.0 / env.unwrapped._max_thrust_scale
 
     # When the primary handler is a gamepad, also init a secondary keyboard
     # handler so that R (reset) and Escape (quit) always work from the keyboard

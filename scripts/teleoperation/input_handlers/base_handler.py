@@ -60,6 +60,8 @@ class BaseInputHandler(ABC):
         """
         self.device = device
         self._current_mode: ControlMode = "velocity"
+        # Thrust input that hovers, 1 / max_thrust_scale; teleop_drone.py sets it from the env.
+        self.hover_thrust: float = 0.65
 
     @property
     def current_mode(self) -> ControlMode:
