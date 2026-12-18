@@ -45,13 +45,10 @@ class KeyboardHandler(BaseInputHandler):
         Escape : Quit
     """
 
-    # Hover fraction: 1 / max_thrust_scale (= 1/1.8 ≈ 0.556).
-    HOVER_THRUST: float = 1.0 / 1.8
-
     # Thrust offset applied while E or Shift is held.
-    # E → HOVER + THRUST_DELTA (drone rises)
-    # Shift → HOVER - THRUST_DELTA (drone descends)
-    # Neither → HOVER (drone holds altitude)
+    # E → hover_thrust + THRUST_DELTA (drone rises)
+    # Shift → hover_thrust - THRUST_DELTA (drone descends)
+    # Neither → hover_thrust (drone holds altitude)
     THRUST_DELTA: float = 0.2
 
     def __init__(self, device: torch.device):
@@ -196,11 +193,11 @@ class KeyboardHandler(BaseInputHandler):
         # Thrust: momentary control relative to hover.
         # E held → rise, Shift held → descend, neither → hold altitude.
         if self._is_key_pressed("E"):
-            state.thrust = min(1.0, self.HOVER_THRUST + self.THRUST_DELTA)
+            state.thrust = min(1.0, self.hover_thrust + self.THRUST_DELTA)
         elif self._is_key_pressed("LEFT_SHIFT"):
-            state.thrust = max(0.0, self.HOVER_THRUST - self.THRUST_DELTA)
+            state.thrust = max(0.0, self.hover_thrust - self.THRUST_DELTA)
         else:
-            state.thrust = self.HOVER_THRUST
+            state.thrust = self.hover_thrust
 
     # ── Cleanup ───────────────────────────────────────────────────────────────
 

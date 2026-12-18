@@ -42,8 +42,6 @@ class GamepadHandler(BaseInputHandler):
 
     DEADZONE = 0.10
 
-    # Hover fraction (must match KeyboardHandler.HOVER_THRUST)
-    _HOVER = 1.0 / 1.8
     # Thrust excursion above/below hover when stick is at full deflection
     _THRUST_DELTA = 0.35
 
@@ -183,7 +181,7 @@ class GamepadHandler(BaseInputHandler):
             state.yaw_rate =  yaw_input
             # Thrust: spring-centred stick → centre = hover, up = rise, down = descend
             # Matches KeyboardHandler behaviour (no input = hold altitude).
-            thrust = self._HOVER + thrust_input * self._THRUST_DELTA
+            thrust = self.hover_thrust + thrust_input * self._THRUST_DELTA
             state.thrust = float(max(0.0, min(1.0, thrust)))
 
         elif self._current_mode == "position":

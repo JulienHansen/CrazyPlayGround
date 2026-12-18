@@ -28,8 +28,11 @@ HERE = os.path.dirname(__file__)
 sys.path.append(os.path.join(HERE, "..", "execution", "single_drone_exec"))
 sys.path.append(os.path.join(HERE, "..", "execution", "single_drone_exec", "hover"))
 sys.path.append(os.path.join(HERE, "..", "sim_eval", "single_drone_exec", "hover"))
+PKG = os.path.join(HERE, "..", "source", "CrazyPlayGround", "CrazyPlayGround")
+sys.path.append(PKG)
 from analyze_vel import compute_metrics, load_flight  # noqa: E402
 from cflib.crazyflie.log import LogConfig  # noqa: E402
+from controllers import load_config, resolve_max_thrust_scale  # noqa: E402
 
 COMMON_DIR = os.path.realpath(os.path.join(HERE, "..", "execution", "single_drone_exec", "common"))
 
@@ -588,6 +591,8 @@ def _class_attribute(path, class_name, attribute):
             for statement in node.body:
                 if isinstance(statement, ast.Assign) and statement.targets[0].id == attribute:
                     return ast.literal_eval(statement.value)
+                if isinstance(statement, ast.AnnAssign) and statement.target.id == attribute:
+                    return ast.literal_eval(statement.value)
     raise LookupError(f"{class_name}.{attribute} not in {path}")
 
 
@@ -602,5 +607,9 @@ def test_exec_rate_thrust_range_matches_the_sim():
     """exec_rate.py maps the action over the range the policy was trained on."""
     sim = os.path.join(HERE, "..", "source", "CrazyPlayGround", "CrazyPlayGround", "tasks", "direct", "hovering", "rate_hovering.py")
     deploy = os.path.join(HERE, "..", "execution", "single_drone_exec", "hover", "exec_rate.py")
-    for sim_name, deploy_name in (("min_thrust_scale", "MIN_THRUST_SCALE"), ("max_thrust_scale", "MAX_THRUST_SCALE")):
-        assert _module_constant(deploy, deploy_name) == _class_attribute(sim, "QuadcopterEnvCfg", sim_name)
+    assert _module_constant(deploy, "MIN_THRUST_SCALE") == _class_attribute(sim, "QuadcopterEnvCfg", "min_thrust_scale")
+    phys = load_config(os.path.join(PKG, "controllers", "crazyflie.yaml")).physics
+    sim_max = resolve_max_thrust_scale(
+        _class_attribute(sim, "QuadcopterEnvCfg", "max_thrust_scale"), phys.mass, phys.max_thrust
+    )
+    assert _module_constant(deploy, "MAX_THRUST_SCALE") == pytest.approx(sim_max, abs=1e-4)
