@@ -28,6 +28,10 @@ Sim-to-real randomisation (off by default), drawn per episode:
   b ~ N(0, noise_bias_std^2); ``true_state`` stays clean.
 - Wind: constant world-frame force, |F| ~ U(wind_force_range), uniform direction (m*g ~ 0.312 N).
 - Actuation: body gets k_T * T, k_tau * tau, k ~ U(thrust/torque_scale_range); PID assumes nominal.
+
+``privileged_info()`` returns this episode's draws (latency, actuation scales, wind, motor tau,
+noise bias) and the commands not yet applied, for a critic that sees more than the policy.
+It is not part of the observation.
 """
 
 from __future__ import annotations
@@ -308,6 +312,7 @@ class QuadcopterEnv(DirectRLEnv):
         self.wind_force_world = torch.zeros(n, 3, device=dev)  # (num_envs, 3), world frame, N
         self.thrust_scale = torch.ones(n, device=dev)
         self.torque_scale = torch.ones(n, device=dev)
+        self.motor_tau = torch.full((n,), float("nan"), device=dev)  # tau_up = tau_down [s]; NaN until the first reset
         # skip the extra composer call entirely when nothing is randomised (tuple: Hydra may give a list)
         self.randomize_actuation = (tuple(cfg.thrust_scale_range), tuple(cfg.torque_scale_range)) != ((1.0, 1.0),) * 2
 
@@ -485,6 +490,37 @@ class QuadcopterEnv(DirectRLEnv):
         cfg = self.cfg
         return cfg.distance_reward_length * (cfg.distance_reward_length_min / cfg.distance_reward_length) ** progress
 
+    def privileged_info(self) -> dict[str, torch.Tensor]:
+        """This episode's randomisation draws and the pending commands, hidden from the policy.
+
+        Read after a step (or reset), like the observation. The commands still pending are the
+        d newest: they reach the controller over the next d steps, oldest first.
+
+        Returns:
+            ``action_latency_steps``: (num_envs,) long, this episode's d in policy steps.
+            ``pending_actions``: (num_envs, D, 4) commands in [-1, 1], D = max latency, oldest
+            first and right-aligned: the last d slots of env i are pending, the others hold
+            ``history_fill_value``. (num_envs, 0, 4) when the latency is off.
+            ``thrust_scale``, ``torque_scale``: (num_envs,) actuation factors k_T, k_tau.
+            ``wind_force_w``: (num_envs, 3) world frame, N.
+            ``motor_tau``: (num_envs,) motor time constant tau_up = tau_down, s.
+            ``obs_noise_bias``: (num_envs, 18) constant observation offset (0 without noise).
+        """
+        dmax = self.delay_max_steps
+        pending = self.cmd_history[:, self.cmd_history.shape[1] - dmax :]  # [N, D, A]
+        # slot j of the D newest is pending iff j >= D - d
+        is_pending = torch.arange(dmax, device=self.device) >= dmax - self.delay_steps[:, None]  # [N, D]
+        pending = torch.where(is_pending[..., None], pending, self.cfg.history_fill_value)
+        return {
+            "action_latency_steps": self.delay_steps.clone(),
+            "pending_actions": pending,
+            "thrust_scale": self.thrust_scale.clone(),
+            "torque_scale": self.torque_scale.clone(),
+            "wind_force_w": self.wind_force_world.clone(),
+            "motor_tau": self.motor_tau.clone(),
+            "obs_noise_bias": self.obs_noise_bias.clone(),
+        }
+
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self.max_episode_length - 1
         died = torch.logical_or(self._robot.data.root_pos_w[:, 2] < 0.1, self._robot.data.root_pos_w[:, 2] > 2.0)
@@ -541,7 +577,8 @@ class QuadcopterEnv(DirectRLEnv):
 
         self._ctrl.reset(env_ids)
         n, dev = len(env_ids), self.device
-        self._ctrl.set_motor_tau(torch.empty(n, device=dev).uniform_(*self.cfg.motor_tau_range), env_ids)
+        self.motor_tau[env_ids] = torch.empty(n, device=dev).uniform_(*self.cfg.motor_tau_range)
+        self._ctrl.set_motor_tau(self.motor_tau[env_ids], env_ids)
 
         # history/latency: fill action slots, draw this episode's d, flag the obs window for refill
         self.cmd_history[env_ids] = self.cfg.history_fill_value
