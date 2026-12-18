@@ -1,4 +1,5 @@
 import os
+import sys
 import math
 import time
 import threading
@@ -17,6 +18,11 @@ from skrl.models.torch import Model, GaussianMixin
 from skrl.agents.torch.ppo import PPO, PPO_CFG
 from skrl.resources.preprocessors.torch import RunningStandardScaler
 
+# Make the `common` package importable; appended so it cannot shadow installed modules.
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common.trajectories import build_lap, interp_waypoints
+from common.utils import positive_float
+
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 logging.basicConfig(format="{asctime} [{levelname}] {message}",
                     style="{", datefmt="%Y-%m-%d %H:%M:%S", level=logging.INFO)
@@ -27,7 +33,7 @@ POS_STALE_TIMEOUT_S    = 0.5   # max seconds without position callback
 POS_VARIANCE_THRESHOLD = 0.5   # kalman variance [m²]
 
 # ── Trajectory parameters (must match PosTrackingEnvCfg) ──────────────────────
-TRAJ_W         = 1.0             # angular speed multiplier
+TRAJ_SPEED     = 1.0             # [m/s]
 TRAJ_SCALE     = [2.0, 2.0, 1.0] # [m] XY and Z scale
 TRAJ_ORIGIN    = [0.0, 0.0, 1.5] # world-frame origin [m]
 TRAJ_C         = 0.0             # lemniscate z-coupling parameter
@@ -41,16 +47,7 @@ MAX_POSITION_DELTA = 0.5   # m  (must match PosTrackingEnvCfg.max_position_delta
 
 # ── Trajectory utilities ───────────────────────────────────────────────────────
 
-def _lemniscate(t: float, c: float = 0.0):
-    """Lemniscate of Bernoulli. Returns unnormalised (unit-amplitude) x, y, z."""
-    denom = 1.0 + math.sin(t) ** 2
-    x = math.cos(t) / denom
-    y = math.sin(t) * math.cos(t) / denom
-    z = c * math.sin(2.0 * t)
-    return x, y, z
-
-
-def compute_waypoints_world(step: int) -> torch.Tensor:
+def compute_waypoints_world(step: int, lap, speed: float) -> torch.Tensor:
     """Compute FUTURE_STEPS lookahead waypoints in world frame.
 
     Uses the same formula as TrackingEnv._compute_traj (fixed params, no env offset).
@@ -58,15 +55,10 @@ def compute_waypoints_world(step: int) -> torch.Tensor:
     Returns:
         Tensor [FUTURE_STEPS, 3]
     """
-    scale  = torch.tensor(TRAJ_SCALE,  dtype=torch.float32, device=device)
-    origin = torch.tensor(TRAJ_ORIGIN, dtype=torch.float32, device=device)
-    pts = []
-    for k in range(1, FUTURE_STEPS + 1):
-        t_k = TRAJ_W * (step + k * TRAJ_STEP_SIZE) * CONTROL_DT
-        x, y, z = _lemniscate(t_k, c=TRAJ_C)
-        raw = torch.tensor([x, y, z], dtype=torch.float32, device=device)
-        pts.append(raw * scale + origin)
-    return torch.stack(pts, dim=0)  # [4, 3]
+    waypoints_w, length = lap
+    k = torch.arange(1, FUTURE_STEPS + 1, dtype=torch.float32, device=device)
+    distance = speed * (step + k * TRAJ_STEP_SIZE) * CONTROL_DT  # [4] m
+    return interp_waypoints(waypoints_w[None], length[None], distance[None])[0]
 
 
 # ── Quaternion math ────────────────────────────────────────────────────────────
@@ -93,12 +85,13 @@ def quat_inv(q, eps=1e-9):
 # ── Observation builder ────────────────────────────────────────────────────────
 
 def build_observation(step: int, pos: torch.Tensor, vel_w: torch.Tensor,
-                      quat: torch.Tensor, ang_vel_b: torch.Tensor) -> torch.Tensor:
+                      quat: torch.Tensor, ang_vel_b: torch.Tensor,
+                      lap, speed: float) -> torch.Tensor:
     """Build the 22-D observation matching TrackingEnv._get_observations().
 
     Layout: rpos_1..4 (3×4=12) | lin_vel_b (3) | ang_vel_b (3) | quat (4) = 22
     """
-    waypoints_w = compute_waypoints_world(step)  # [4, 3]
+    waypoints_w = compute_waypoints_world(step, lap, speed)  # [4, 3]
     rpos_list = []
     for i in range(FUTURE_STEPS):
         rpos_b = quat_apply(quat_inv(quat), waypoints_w[i] - pos)
@@ -135,10 +128,12 @@ class Policy(GaussianMixin, Model):
 class CrazyflieController:
     """Runs a trained trajectory-tracking position-control RL agent on the Crazyflie."""
 
-    def __init__(self, uri: str, agent: PPO):
+    def __init__(self, uri: str, agent: PPO, traj_speed: float = TRAJ_SPEED):
         self.uri   = uri
         self.cf    = Crazyflie()
         self.agent = agent
+        self.lap   = tuple(t.to(device) for t in build_lap("lemniscate", TRAJ_SCALE, TRAJ_ORIGIN, c=TRAJ_C))
+        self.traj_speed = traj_speed  # m/s
 
         self.current_pos     = torch.zeros(3, dtype=torch.float32, device=device)
         self.current_vel_w   = torch.zeros(3, dtype=torch.float32, device=device)
@@ -309,7 +304,7 @@ class CrazyflieController:
                 quat = self.current_quat.clone()
                 ang  = self.current_ang_vel.clone()
 
-            obs = build_observation(step, pos, vel, quat, ang)
+            obs = build_observation(step, pos, vel, quat, ang, self.lap, self.traj_speed)
 
             with torch.no_grad():
                 _, outputs = self.agent.act(obs.unsqueeze(0), None, timestep=0, timesteps=1)
@@ -381,10 +376,12 @@ def main():
                         help="Path to the trained model checkpoint")
     parser.add_argument("--uri", type=str, default="radio://0/40/2M/E7E7E7E7E1",
                         help="Crazyflie radio URI")
+    parser.add_argument("--traj-speed", type=positive_float, default=TRAJ_SPEED, metavar="M_S",
+                        help=f"Reference speed in m/s (default: {TRAJ_SPEED}).")
     args = parser.parse_args()
 
     agent = load_agent(args.checkpoint, device)
-    controller = CrazyflieController(uri=args.uri, agent=agent)
+    controller = CrazyflieController(uri=args.uri, agent=agent, traj_speed=args.traj_speed)
 
     try:
         controller.start()

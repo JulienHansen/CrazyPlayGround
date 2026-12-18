@@ -228,6 +228,13 @@ def nonnegative_int(text: str) -> int:
     return value
 
 
+def positive_float(text: str) -> float:
+    value = float(text)
+    if not 0.0 < value < math.inf:
+        raise argparse.ArgumentTypeError(f"must be > 0, got {value}")
+    return value
+
+
 logger = logging.getLogger("CrazyflieRL")
 
 

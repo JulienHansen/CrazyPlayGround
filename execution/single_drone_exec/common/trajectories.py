@@ -71,3 +71,47 @@ def reference_w(t: Tensor, traj_type: str, scale: Sequence[float], origin: Seque
     scale = torch.tensor(scale, dtype=t.dtype, device=t.device)
     origin = torch.tensor(origin, dtype=t.dtype, device=t.device)
     return unit_shape(t, traj_type, c) * scale + origin
+
+
+# ── Arc-length resampling (verbatim from tasks/direct/track/trajectories.py) ───
+
+def resample_by_arc_length(points: Tensor, k: int) -> tuple[Tensor, Tensor]:
+    """Dense lap [N, M+1, 3] m -> ([N, k+1, 3] equally spaced waypoints m, [N] lap length m)."""
+    m = points.shape[1] - 1
+    seg_norm = torch.linalg.norm(points[:, 1:] - points[:, :-1], dim=-1)                  # [N, M]
+    cum_norm = torch.cat([torch.zeros_like(seg_norm[:, :1]), torch.cumsum(seg_norm, dim=1)], dim=1)  # [N, M+1]
+    length = cum_norm[:, -1]
+    targets = torch.linspace(0.0, 1.0, k + 1, device=points.device) * length.unsqueeze(1)  # [N, k+1]
+    idx = (torch.searchsorted(cum_norm, targets.contiguous(), right=True) - 1).clamp(0, m - 1)
+    c0, c1 = cum_norm.gather(1, idx), cum_norm.gather(1, idx + 1)
+    frac = ((targets - c0) / (c1 - c0).clamp_min(1e-12)).clamp(0.0, 1.0).unsqueeze(-1)  # [N, k+1, 1]
+    gather_idx = idx.unsqueeze(-1).expand(-1, -1, 3)
+    p0 = points.gather(1, gather_idx)
+    p1 = points.gather(1, gather_idx + 1)
+    return p0 + frac * (p1 - p0), length
+
+
+def interp_waypoints(waypoints: Tensor, length: Tensor, distance: Tensor) -> Tensor:
+    """Positions [N, S, 3] m at distances [N, S] m along closed laps [N, k+1, 3] of length [N] m."""
+    k = waypoints.shape[1] - 1
+    length = length.unsqueeze(1)                     # [N, 1]
+    lap = torch.floor(distance / length)             # [N, S]
+    u = (distance - lap * length) * (k / length)     # [N, S], in segments
+    idx = torch.floor(u).long().clamp(0, k - 1)
+    frac = (u - idx).clamp(0.0, 1.0).unsqueeze(-1)   # [N, S, 1]
+    gather_idx = idx.unsqueeze(-1).expand(-1, -1, 3)
+    p0 = waypoints.gather(1, gather_idx)
+    p1 = waypoints.gather(1, gather_idx + 1)
+    return p0 + frac * (p1 - p0)
+
+
+TRAJ_NUM_WAYPOINTS = 256  # equal-length segments per lap
+
+
+def build_lap(traj_type: str, scale: Sequence[float], origin: Sequence[float], c: float = 0.0,
+              t0: float = 0.0, k: int = TRAJ_NUM_WAYPOINTS) -> tuple[Tensor, Tensor]:
+    """One lap from phase `t0` (rad): ((k+1, 3) waypoints, world frame, m; () length, m)."""
+    u = torch.linspace(0.0, 2.0 * math.pi, 4 * k + 1)
+    dense_w = reference_w(t0 + u, traj_type, scale, origin, c=c)  # [4k+1, 3]
+    waypoints_w, length = resample_by_arc_length(dense_w.unsqueeze(0), k)
+    return waypoints_w[0], length[0]
