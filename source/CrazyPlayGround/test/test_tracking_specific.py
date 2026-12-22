@@ -23,6 +23,8 @@ from sim_helpers import (  # noqa: E402
     start,
 )
 
+from CrazyPlayGround.tasks.direct.track.trajectories import TRAJECTORIES  # noqa: E402
+
 
 def ref_error(env, env_ids) -> torch.Tensor:
     """(len(env_ids),) distance to the reference of the reward and the termination, m."""
@@ -43,6 +45,30 @@ def test_reference_ignores_episode_length_buf():
         ref = env._current_ref_w(ids)
         env.episode_length_buf[:] = 0
         torch.testing.assert_close(env._current_ref_w(ids), ref)
+    finally:
+        env.close()
+
+
+def test_reference_speed_over_an_episode():
+    """Within 1 % of the sampled speed."""
+    env = make_env(VelTrackingEnvCfg)
+    try:
+        env.reset()
+        ids, dt = env._robot._ALL_INDICES, env.step_dt
+        for traj_type in TRAJECTORIES:
+            env.cfg.trajectory_type = traj_type
+            env._sample_traj_params(ids)
+            lo, hi = env.cfg.traj_speed_range
+            assert ((env._traj_speed >= lo) & (env._traj_speed <= hi)).all()
+            refs = []
+            for step in range(env.max_episode_length + 1):
+                env.episode_step[:] = step
+                refs.append(env._current_ref_w(ids))
+            refs = torch.stack(refs, dim=1)                                       # [N, S+1, 3]
+            ratio = torch.linalg.norm(refs[:, 1:] - refs[:, :-1], dim=-1) / dt / env._traj_speed.unsqueeze(1)
+            assert ((ratio.mean(dim=1) - 1.0).abs() < 0.01).all(), traj_type
+            if traj_type in ("lemniscate", "circle", "vertical_circle", "trefoil"):
+                assert ((ratio - 1.0).abs() < 0.01).all(), traj_type
     finally:
         env.close()
 

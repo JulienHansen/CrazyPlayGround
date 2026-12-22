@@ -307,7 +307,7 @@ class CrazyflieController(CrazyflieStateBase):
         time.sleep(0.5)
 
         # ── Phase 1: position-controlled takeoff (high-level commander) ──────
-        # As traj_tracking/exec_vel.py. The onboard position PID lifts off on its own thrust
+        # As traj_tracking/exec_track.py. The onboard position PID lifts off on its own thrust
         # base, so takeoff does not depend on hover_thrust_pct (a thrust ramp up to hover thrust
         # cannot climb). The stabMode params above only affect low-level RPYT setpoints, so the
         # first send_setpoint_manual in Phase 2 takes over from the HLC in rate mode.

@@ -58,16 +58,30 @@ python exec_vel.py --checkpoint ../checkpoints/best_agent.pt --uri radio://0/80/
 
 ### Trajectory tracking (single drone)
 
-`execution/single_drone_exec/traj_tracking/exec_vel.py` flies a `Vel-Tracking` policy along the lemniscate:
+`execution/single_drone_exec/traj_tracking/exec_track.py` flies a `TrackingEnv` policy of any control mode; mode, scales and history come from the run's `params/env.yaml`.
 
 ```bash
-python exec_vel.py --checkpoint logs/skrl/<dir>/<run>/checkpoints/best_agent.pt --uri radio://0/40/2M/E7E7E7E7E8
+python exec_track.py --checkpoint logs/skrl/<dir>/<run>/checkpoints/best_agent.pt --uri radio://0/40/2M/E7E7E7E7E8 \
+    --record-path flights/track.parquet
 ```
 
-- A policy trained with history (`obs_input_hist` K frames, `action_input_hist` M past actions) gets the same input as in the env: the last K 22-D frames, oldest first and primed with copies of the first, then the last M commanded actions. K and M are read from the run's `params/env.yaml`, next to `checkpoints/`.
-- `--obs-input-hist K` / `--action-input-hist M` are only needed for a checkpoint copied out of its run; a flag that disagrees with `env.yaml` is an error. If `env.yaml` lacks one of the two knobs, it takes its default (K=1, M=0) with a warning.
-- `--takeoff-height` must lie within the arena heights `ARENA_MIN_HEIGHT_M`–`ARENA_MAX_HEIGHT_M` (`common/utils.py`), the same bounds as the arena fence.
-- The two-drone script (`execution/multi_drones_exec/traj_tracking/exec_vel.py`) still takes only policies trained without history (22-D input).
+| `control_mode` | Setpoint sent at 100 Hz |
+|---|---|
+| `position` | `send_position_setpoint(pos + a * max_position_delta)` |
+| `velocity` | `send_velocity_world_setpoint(a * max_velocity)` |
+| `attitude` | `send_setpoint_manual(..., rate=False)` |
+| `body_rate` | `send_setpoint_manual(..., rate=True)` |
+
+Takeoff, fly to the reference start, policy until Ctrl-C or `--duration` s, land.
+
+- **Reference:** `--trajectory`, `--traj-speed` (constant, m/s; default: the middle of the run's `traj_speed_range`), `--traj-scale` (default 1.5 m). A value outside the training ranges flies with a warning. Runs trained before #96 stored `traj_speed_range` in rad/s: they fly here at a linear speed they never saw.
+- **Fence:** laps closer than 0.2 m to the fence are refused (circle: scale ≤ 1.5); a breach flies back and lands. `--takeoff-height` must lie within the fence's heights.
+- **Thrust (attitude, body_rate):** hover maps to `--hover-thrust-pct` (77), action floor to `--min-thrust-pct` (25).
+- **Safety (attitude, body_rate):** flies back and lands on tilt > 45°, gyro > 270°/s or tracking error > 0.6 m.
+- **History:** K frames and M past actions, as in the env. If `env.yaml` lacks one of the two, it takes its default (K=1, M=0) with a warning.
+- **Checkpoint without its `env.yaml`:** pass `--control-mode`, `--obs-input-hist` and `--action-input-hist`. A flag that disagrees with `env.yaml` is an error.
+- **Recording:** one Parquet row per step: observation, action, setpoint, state, target, tracking error, IMU.
+- The two-drone script (`execution/multi_drones_exec/traj_tracking/exec_vel.py`) only takes policies without history.
 
 ## Multi-drone execution
 
