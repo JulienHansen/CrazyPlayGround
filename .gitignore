@@ -36,6 +36,8 @@ wandb/
 *.pth
 *.ckpt
 *.pkl
+# golden rollouts of the env tests are reference data, not checkpoints
+!source/CrazyPlayGround/test/golden/*.pt
 
 execution/**/cache/
 site/
