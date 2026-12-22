@@ -1,5 +1,5 @@
 """Tracking only: trajectory clock, tracking metrics, recorded states, the hover-command reset fill and
-the per-episode motor time constants.
+the per-episode motor time constants, and the identity trajectory frame.
 
 Run (from the repo root, needs Isaac Sim and a GPU):
     python -m pytest source/CrazyPlayGround/test/test_tracking_specific.py -v
@@ -11,6 +11,7 @@ simulation_app = AppLauncher(headless=True).app
 
 import pytest  # noqa: E402
 import torch  # noqa: E402
+from isaaclab.utils.math import quat_apply  # noqa: E402
 
 from sim_helpers import (  # noqa: E402
     N,
@@ -28,7 +29,7 @@ from CrazyPlayGround.tasks.direct.track.trajectories import TRAJECTORIES  # noqa
 
 def ref_error(env, env_ids) -> torch.Tensor:
     """(len(env_ids),) distance to the reference of the reward and the termination, m."""
-    return torch.linalg.norm(env._current_ref_w(env_ids) - env._robot.data.root_pos_w[env_ids], dim=1)
+    return torch.linalg.norm(env._current_ref_w(env_ids) - env._robot.data.root_pos_w.torch[env_ids], dim=1)
 
 
 def test_reference_ignores_episode_length_buf():
@@ -36,12 +37,12 @@ def test_reference_ignores_episode_length_buf():
     env = make_env(VelTrackingEnvCfg)
     try:
         env.reset()
-        ids = env._robot._ALL_INDICES
+        ids = torch.arange(env.num_envs, device=env.device)
         assert env.episode_length_buf.any()  # the full reset randomised the episode clocks
         assert (env.episode_step == 0).all()
         # spawned on the trajectory's start, within the spawn noise (+-0.3 m in x, y, +-0.2 m in z)
         start_w = env._compute_traj(steps=1, env_ids=ids, step_size=0.0)[:, 0]
-        assert (torch.linalg.norm(env._robot.data.root_pos_w - start_w, dim=1) < 0.5).all()
+        assert (torch.linalg.norm(env._robot.data.root_pos_w.torch - start_w, dim=1) < 0.5).all()
         ref = env._current_ref_w(ids)
         env.episode_length_buf[:] = 0
         torch.testing.assert_close(env._current_ref_w(ids), ref)
@@ -54,7 +55,7 @@ def test_reference_speed_over_an_episode():
     env = make_env(VelTrackingEnvCfg)
     try:
         env.reset()
-        ids, dt = env._robot._ALL_INDICES, env.step_dt
+        ids, dt = torch.arange(env.num_envs, device=env.device), env.step_dt
         for traj_type in TRAJECTORIES:
             env.cfg.trajectory_type = traj_type
             env._sample_traj_params(ids)
@@ -86,7 +87,7 @@ def test_tracking_metrics_per_episode():
 
     def episode(steps: int, clamp_check: bool):
         """Run one episode of ``steps`` steps that times out on the last; return (errors, efforts)."""
-        ids = env._robot._ALL_INDICES
+        ids = torch.arange(env.num_envs, device=env.device)
         errors, efforts = [], []
         final_errors.clear()
         for t in range(1, steps + 1):
@@ -143,8 +144,8 @@ def test_record_states_match_the_scored_error():
             torch.testing.assert_close(torch.linalg.norm(s["pos"] - s["ref"], dim=1), env._error[:, t - 1])
             torch.testing.assert_close(s["action_cmd"], a.clamp(-1.0, 1.0))
             if t < T:  # before the time-out reset moves the drones and redraws the DR knobs
-                torch.testing.assert_close(s["pos"] + env._terrain.env_origins, env._robot.data.root_pos_w)
-                torch.testing.assert_close(s["vel_w"], env._robot.data.root_lin_vel_w)
+                torch.testing.assert_close(s["pos"] + env._terrain.env_origins, env._robot.data.root_pos_w.torch)
+                torch.testing.assert_close(s["vel_w"], env._robot.data.root_lin_vel_w.torch)
                 for key, attr in (("delay_steps", "delay_steps"), ("wind_force_w", "wind_force_world"),
                                   ("thrust_scale", "thrust_scale"), ("torque_scale", "torque_scale")):
                     torch.testing.assert_close(s[key], getattr(env, attr))  # this episode's draws
@@ -240,3 +241,15 @@ def test_motor_tau_drawn_per_episode(cfg_cls):
                 torch.testing.assert_close(t, torch.full((N,), expected, device=env.device), atol=1e-5, rtol=0)
         finally:
             env.close()
+
+
+def test_trajectory_without_randomisation_is_not_rotated():
+    """Without randomisation the trajectory frame is the identity: a quaternion of the wrong order
+    would mirror y and z of every waypoint."""
+    env = make_env(VelTrackingEnvCfg, randomize_trajectory=False)
+    try:
+        start(env)
+        v = torch.tensor([[1.0, 2.0, 3.0]], device=env.device).expand(env.num_envs, 3)
+        torch.testing.assert_close(quat_apply(env._traj_rot, v), v)
+    finally:
+        env.close()

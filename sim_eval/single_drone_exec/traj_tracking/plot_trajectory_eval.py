@@ -1,6 +1,6 @@
 """Figures and tables of tracking rollouts recorded by play.py --eval_csv: the path, the reference, the error.
 
-    python scripts/skrl/play.py --task Vel-Tracking --headless --checkpoint <agent.pt> --eval_csv a.csv \
+    python scripts/skrl/play.py --task Vel-Tracking --checkpoint <agent.pt> --eval_csv a.csv \
         [env.<knob>=<value> ...]
     python sim_eval/single_drone_exec/traj_tracking/plot_trajectory_eval.py a.parquet [b.parquet ...] \
         [--labels A B ...] [--out DIR] [--name NAME] [--env I] [--max-traces 64] [--overlay]

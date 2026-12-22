@@ -32,12 +32,12 @@ def test_zero_velocity_command_holds_position():
         env.reset()
         env.step(zero)
         start(env)
-        spawn = env._robot.data.root_pos_w.clone()
+        spawn = env._robot.data.root_pos_w.torch.clone()
         vz = []
         for _ in range(100):  # 1 s
             env.step(zero)
-            vz.append(env._robot.data.root_lin_vel_w[:, 2].clone())
-        disp = env._robot.data.root_pos_w - spawn
+            vz.append(env._robot.data.root_lin_vel_w.torch[:, 2].clone())
+        disp = env._robot.data.root_pos_w.torch - spawn
         assert torch.linalg.norm(disp[:, :2], dim=1).max() < 0.01, disp  # m, no horizontal drift
         assert disp[:, 2].abs().max() < 0.3, disp  # m
         assert (vz[-1].abs() < vz[49].abs()).all()  # the sink at 1 s is slower than at 0.5 s
@@ -52,11 +52,11 @@ def test_wind_pushes_along_the_force():
         env.reset()
         env.step(torch.zeros(N, 3, device=env.device))
         start(env)
-        spawn = env._robot.data.root_pos_w.clone()
+        spawn = env._robot.data.root_pos_w.torch.clone()
         direction = env.wind_force_world / env.wind_force_world.norm(dim=1, keepdim=True)
         for _ in range(10):  # 0.1 s: free drift would be ~8 mm
             env.step(torch.zeros(N, 3, device=env.device))
-        displacement = env._robot.data.root_pos_w - spawn
+        displacement = env._robot.data.root_pos_w.torch - spawn
         along = (displacement * direction).sum(1)
         across = torch.linalg.norm(displacement - along[:, None] * direction, dim=1)
         assert (along > 1e-3).all(), along  # every drone moves with its wind

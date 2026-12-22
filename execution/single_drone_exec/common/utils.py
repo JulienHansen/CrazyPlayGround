@@ -386,6 +386,28 @@ def quat_inv(q, eps=1e-9):
     return quat_conjugate(q) / q.pow(2).sum(dim=-1, keepdim=True).clamp(min=eps)
 
 
+def quat_to_rotmat_flat(quat_wxyz: torch.Tensor) -> torch.Tensor:
+    """(9,) row-major body-to-world rotation matrix, as the sim's
+    ``matrix_from_quat(root_quat_w).reshape(-1, 9)``.
+
+    Args:
+        quat_wxyz: (4,) orientation (qw, qx, qy, qz), as cflib's stateEstimate.q*; need not be unit.
+    """
+    qw, qx, qy, qz = quat_wxyz[0], quat_wxyz[1], quat_wxyz[2], quat_wxyz[3]
+    two_s = 2.0 / (qw * qw + qx * qx + qy * qy + qz * qz)
+    return torch.stack([
+        1 - two_s * (qy * qy + qz * qz),
+        two_s * (qx * qy - qz * qw),
+        two_s * (qx * qz + qy * qw),
+        two_s * (qx * qy + qz * qw),
+        1 - two_s * (qx * qx + qz * qz),
+        two_s * (qy * qz - qx * qw),
+        two_s * (qx * qz - qy * qw),
+        two_s * (qy * qz + qx * qw),
+        1 - two_s * (qx * qx + qy * qy),
+    ])
+
+
 def quat_to_euler_deg(quat: Sequence[float]) -> Tuple[float, float, float]:
     """Convert (qw, qx, qy, qz) to (roll, pitch, yaw) in degrees, for display only."""
     qw, qx, qy, qz = quat

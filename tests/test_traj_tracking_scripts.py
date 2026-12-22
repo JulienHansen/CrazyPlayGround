@@ -20,7 +20,7 @@ HERE = os.path.dirname(__file__)
 SCRIPT = os.path.join(HERE, "..", "execution", "single_drone_exec", "traj_tracking", "exec_track.py")
 TRAINING_TRAJECTORIES = os.path.join(HERE, "..", "source", "CrazyPlayGround", "CrazyPlayGround", "tasks", "direct",
                                      "track", "trajectories.py")
-FRAME = 22
+FRAME = 27
 MAX_VEL = 3.0  # VelTrackingEnvCfg.max_velocity
 
 
@@ -130,7 +130,8 @@ def test_frame_is_built_as_tracking_env(monkeypatch):
     for step, seen in enumerate(agent.seen):
         pos = torch.tensor(moving(step))
         rpos = (controller.reference.waypoints(step) - pos).flatten().tolist()
-        assert seen == pytest.approx(rpos + list(VEL) + [math.radians(g) for g in IMU[:3]] + [1.0, 0.0, 0.0, 0.0])
+        assert seen == pytest.approx(rpos + list(VEL) + [math.radians(g) for g in IMU[:3]]
+                                     + [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
 
 
 def test_window_and_action_history(monkeypatch):

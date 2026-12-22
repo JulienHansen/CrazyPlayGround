@@ -10,7 +10,7 @@ import torch
 
 from .trajectories import TRAJECTORIES, build_lap, interp_waypoints
 from .utils import (ARENA_FENCE, ARENA_MAX_HEIGHT_M, ARENA_MIN_HEIGHT_M, Fence, go_to_unless_landing, hover_for,
-                    positive_float, quat_apply, quat_inv, takeoff_unless_landing)
+                    positive_float, quat_apply, quat_inv, quat_to_rotmat_flat, takeoff_unless_landing)
 
 logger = logging.getLogger("CrazyflieRL")
 
@@ -32,10 +32,10 @@ GOTO_MIN_DURATION_S = 2.0
 STABILIZE_PAUSE_S   = 1.0
 
 # ── Policy input (must match TrackingEnv._get_observations) ────────────────────
-OBS_STEP_DIM = 3 * FUTURE_STEPS + 10  # 22
+OBS_STEP_DIM = 3 * FUTURE_STEPS + 15  # 27
 OBS_FIELDS = ([f"rpos{i}_b_{c}" for i in range(1, FUTURE_STEPS + 1) for c in "xyz"]
               + [f"lin_vel_b_{c}" for c in "xyz"] + [f"ang_vel_b_{c}" for c in "xyz"]
-              + [f"obs_quat_{c}" for c in "wxyz"])  # quat_* are the state columns
+              + [f"obs_rotmat_{i}" for i in range(9)])
 
 
 class Reference:
@@ -98,11 +98,12 @@ class Reference:
 
 def build_observation(pos_w: torch.Tensor, vel_w: torch.Tensor, ang_vel_b: torch.Tensor,
                       quat_wxyz: torch.Tensor, waypoints_w: torch.Tensor) -> torch.Tensor:
-    """(22,) frame: rpos_1..4_b | lin_vel_b | ang_vel_b | quat. Inputs: world frame m, m/s; body rad/s; wxyz."""
+    """(27,) frame: rpos_1..4_b | lin_vel_b | ang_vel_b | rot_mat (row-major). Inputs: world frame m, m/s;
+    body rad/s; wxyz."""
     q_inv = quat_inv(quat_wxyz)
     rpos_b = [quat_apply(q_inv, waypoints_w[i] - pos_w) for i in range(FUTURE_STEPS)]
     lin_vel_b = quat_apply(q_inv, vel_w)
-    return torch.cat(rpos_b + [lin_vel_b, ang_vel_b, quat_wxyz], dim=-1)
+    return torch.cat(rpos_b + [lin_vel_b, ang_vel_b, quat_to_rotmat_flat(quat_wxyz)], dim=-1)
 
 
 def take_off(controller, height: float, stale_timeout_s: float) -> bool:
