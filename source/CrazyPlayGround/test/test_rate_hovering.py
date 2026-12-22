@@ -17,7 +17,7 @@ import torch  # noqa: E402
 import omni.usd  # noqa: E402
 from isaaclab.utils.math import matrix_from_quat, quat_apply_inverse, subtract_frame_transforms  # noqa: E402
 
-from CrazyPlayGround.tasks.direct.hovering.rate_hovering import QuadcopterEnv, QuadcopterEnvCfg  # noqa: E402
+from CrazyPlayGround.tasks.direct.hovering.hovering_env import HoveringEnv, RateHoveringEnvCfg  # noqa: E402
 from CrazyPlayGround.tasks.direct.hovering.step_response import step_response  # noqa: E402
 
 N, K, M = 4, 3, 2
@@ -26,14 +26,14 @@ FILL = -10.0  # history_fill_value: "no command" in empty action slots
 METRIC_KEYS = ("tau", "overshoot", "settling_time", "steady_state_error", "effort")
 
 
-def make_env(num_envs: int = N, crashes: bool = False, **knobs) -> QuadcopterEnv:
+def make_env(num_envs: int = N, crashes: bool = False, **knobs) -> HoveringEnv:
     omni.usd.get_context().new_stage()
-    cfg = QuadcopterEnvCfg()
+    cfg = RateHoveringEnvCfg()
     cfg.scene.num_envs = num_envs
     cfg.debug_vis = False
     for key, value in knobs.items():  # set after the cfg is built, as Hydra does
         setattr(cfg, key, value)
-    env = QuadcopterEnv(cfg)
+    env = HoveringEnv(cfg)
     if crashes:
         return env
     # Drones spawn up to 2.0 m, the env's kill height, so a command can reset an env
@@ -139,7 +139,7 @@ def test_invalid_knobs_raise(knobs):
 
 
 def test_defaults_are_plain_hovering():
-    cfg = QuadcopterEnvCfg()
+    cfg = RateHoveringEnvCfg()
     assert not cfg.add_noise
     assert (cfg.noise_corr, cfg.noise_bias_std, tuple(cfg.wind_force_range)) == (0.0, 0.0, (0.0, 0.0))
     assert (tuple(cfg.thrust_scale_range), tuple(cfg.torque_scale_range)) == ((1.0, 1.0), (1.0, 1.0))
