@@ -24,7 +24,8 @@ and experiment results are centralised in one W&B team, `crazyplayground`.
 | `sim_eval/` | Offline policy evaluation, laid out like `execution/single_drone_exec/`: `hover/analyze_vel.py` (metrics of recorded flights), `traj_tracking/plot_trajectory_eval.py` (path vs reference and error, from the `.parquet` of `play.py --eval_csv`). Nothing here flies a drone |
 | `experiments/config/sweep/<task>/*.json` | Experiment definitions; see **Running experiments** |
 | `experiments/parser.py`, `wandb_check.py` | Expand a sweep file into runs; check which runs are already done on W&B |
-| `tests/` | pytest. Hardware tests drive the real scripts against a fake Crazyflie |
+| `tests/` | pytest without Isaac Sim. Hardware tests drive the real scripts against a fake Crazyflie; `test_env_core_*.py` test the envs' shared logic |
+| `source/CrazyPlayGround/test/` | Isaac Sim env tests (contract, wiring, per-task, physics, golden rollouts); helpers in `sim_helpers.py` |
 | `docs/` | MkDocs: environments, controller, configuration, deployment |
 
 Task IDs read `<Level>-<Task>`, where the level is the setpoint the policy sends
@@ -60,7 +61,19 @@ python experiments/wandb_check.py experiments/config/sweep/hovering/test_01.json
 
 python -m pytest tests/test_sweep_parser.py tests/test_wandb_check.py   # needs only pytest
 python -m pytest tests/                                                 # also torch, pyarrow, cflib
+python -m pytest tests/test_env_core_*.py                               # env logic (env_core.py) on a CPU, ~5 s
+
+# Isaac Sim env tests: one process per file (one simulator per process), needs a GPU
+python -m pytest source/CrazyPlayGround/test/test_env_contract.py      # likewise test_env_wiring, test_*_specific, test_physics
+python -m pytest source/CrazyPlayGround/test/test_golden.py            # seeded rollouts vs test/golden/*.pt
 ```
+
+Env tests are layered. Maths shared by the envs lives in `tasks/direct/env_core.py` (pure
+torch) and is tested in `tests/test_env_core_*.py`. The Isaac Sim tests check, once per env class,
+that the env wires it correctly, plus a contract over every gym ID. Put a new check in the
+cheapest layer that can see the bug. `test_golden.py` fails whenever the same settings produce a
+different rollout. After an intended change to rewards, observations, actions or dynamics, rewrite
+the files with `--update-golden` and give the reason in the commit message.
 
 `train.py` takes Hydra overrides: `env.<field>=<value>` for the env config and
 `agent.agent.<field>=<value>` for skrl (e.g. `agent.agent.learning_rate=3e-4`).

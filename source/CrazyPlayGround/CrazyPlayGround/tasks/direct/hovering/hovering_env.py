@@ -41,7 +41,6 @@ Sim-to-real randomisation (off by default), drawn per episode:
 
 from __future__ import annotations
 
-import logging
 import math
 import pathlib as _pathlib
 
@@ -62,6 +61,7 @@ from isaaclab_assets import CRAZYFLIE_CFG  # isort: skip
 from isaaclab.markers import CUBOID_MARKER_CFG  # isort: skip
 from CrazyPlayGround.controllers import CascadePIDController, load_config, resolve_max_thrust_scale
 
+from .. import env_core
 from ..crazyflie_events import CrazyflieEventCfg
 from .step_response import step_response
 
@@ -69,10 +69,9 @@ _DEFAULT_DRONE_CONFIG = str(
     _pathlib.Path(__file__).resolve().parents[3] / "controllers" / "crazyflie.yaml"
 )
 
-logger = logging.getLogger(__name__)
 POS_OBS_DIM = 6        # [lin_vel_b(3), desired_pos_b(3)]
 ATTITUDE_OBS_DIM = 12  # [rot_mat(9), ang_vel_b(3)], appended with obs_attitude
-CONTROL_MODES = ("position", "velocity", "attitude", "body_rate")
+CONTROL_MODES = env_core.HOVERING_CONTROL_MODES
 
 
 def base_obs_dim(cfg: HoveringEnvCfg) -> int:
@@ -224,80 +223,8 @@ class RateHoveringEnvCfg(HoveringEnvCfg):
 
 def check_cfg(cfg: HoveringEnvCfg):
     """Reject knob values that can't work. Called by the env constructor, after Hydra overrides."""
-    if cfg.control_mode not in CONTROL_MODES:
-        raise ValueError(f"control_mode must be one of {CONTROL_MODES}, got {cfg.control_mode!r}")
-    tau_lo, tau_hi = cfg.motor_tau_range
-    wind_lo, wind_hi = cfg.wind_force_range
-    thrust_lo, thrust_hi = cfg.thrust_scale_range
-    torque_lo, torque_hi = cfg.torque_scale_range
-    mode = cfg.control_mode
-    checks = []
-    if mode == "position":
-        checks.append((cfg.max_position_delta > 0.0, f"max_position_delta must be > 0, got {cfg.max_position_delta}"))
-    elif mode == "velocity":
-        checks.append((cfg.max_velocity > 0.0, f"max_velocity must be > 0, got {cfg.max_velocity}"))
-    elif mode == "attitude":
-        checks.append((cfg.max_roll_pitch > 0.0, f"max_roll_pitch must be > 0, got {cfg.max_roll_pitch}"))
-        checks.append((cfg.max_yaw_rate >= 0.0, f"max_yaw_rate must be >= 0, got {cfg.max_yaw_rate}"))
-    elif mode == "body_rate":
-        checks.append((cfg.max_body_rate > 0.0, f"max_body_rate must be > 0, got {cfg.max_body_rate}"))
-    if mode in ("attitude", "body_rate"):
-        checks.append((
-            # max None is derived from the yaml cap (> 1) and checked against it in __init__
-            0.0 < cfg.min_thrust_scale <= 1.0
-            and (cfg.max_thrust_scale is None or 1.0 <= cfg.max_thrust_scale),
-            "thrust scales must satisfy 0 < min_thrust_scale <= 1 <= max_thrust_scale, "
-            f"got ({cfg.min_thrust_scale}, {cfg.max_thrust_scale})",
-        ))
-    checks += [
-        (0.0 <= tau_lo <= tau_hi, f"motor_tau_range must satisfy 0 <= min <= max, got {cfg.motor_tau_range}"),
-        (0.0 <= cfg.noise_corr < 1.0, f"noise_corr must be in [0, 1), got {cfg.noise_corr}"),
-        (cfg.noise_bias_std >= 0.0, f"noise_bias_std must be >= 0, got {cfg.noise_bias_std}"),
-        (0.0 <= wind_lo <= wind_hi, f"wind_force_range must satisfy 0 <= min <= max, got {cfg.wind_force_range}"),
-        (0.0 < thrust_lo <= thrust_hi, f"thrust_scale_range must satisfy 0 < min <= max, got {cfg.thrust_scale_range}"),
-        (0.0 < torque_lo <= torque_hi, f"torque_scale_range must satisfy 0 < min <= max, got {cfg.torque_scale_range}"),
-        (cfg.obs_input_hist >= 1, f"obs_input_hist must be >= 1, got {cfg.obs_input_hist}"),
-        (cfg.action_input_hist >= 0, f"action_input_hist must be >= 0, got {cfg.action_input_hist}"),
-        (cfg.action_latency_steps >= 0, f"action_latency_steps must be >= 0, got {cfg.action_latency_steps}"),
-        (
-            not cfg.action_latency_max_steps or cfg.action_latency_max_steps >= cfg.action_latency_steps,
-            f"action_latency_max_steps must be 0 or >= action_latency_steps ({cfg.action_latency_steps}), "
-            f"got {cfg.action_latency_max_steps}",
-        ),
-        (
-            not -1.0 <= cfg.history_fill_value <= 1.0,
-            f"history_fill_value must lie outside the action range [-1, 1], got {cfg.history_fill_value}",
-        ),
-        (
-            cfg.distance_reward_shape in ("tanh", "multiexp"),
-            "distance_reward_shape must be 'tanh' or 'multiexp' (a single exponential is 'multiexp' "
-            f"with distance_reward_scales=[1.0]), got {cfg.distance_reward_shape!r}",
-        ),
-        (cfg.distance_reward_length > 0.0, f"distance_reward_length must be > 0, got {cfg.distance_reward_length}"),
-        (
-            len(cfg.distance_reward_scales) > 0 and all(s > 0.0 for s in cfg.distance_reward_scales),
-            f"distance_reward_scales must be non-empty and all > 0, got {cfg.distance_reward_scales}",
-        ),
-        (
-            0.0 <= cfg.distance_reward_curriculum_ratio <= 1.0,
-            f"distance_reward_curriculum_ratio must be in [0, 1], got {cfg.distance_reward_curriculum_ratio}",
-        ),
-        (
-            cfg.distance_reward_curriculum_ratio == 0.0 or cfg.total_steps > 0,
-            f"distance_reward_curriculum_ratio > 0 requires total_steps > 0, got {cfg.total_steps}",
-        ),
-        (
-            not cfg.distance_reward_curriculum_ratio
-            or 0.0 < cfg.distance_reward_length_min <= cfg.distance_reward_length,
-            f"distance_reward_length_min must be in (0, distance_reward_length={cfg.distance_reward_length}], "
-            f"got {cfg.distance_reward_length_min}",
-        ),
-    ]
-    for ok, msg in checks:
-        if not ok:
-            raise ValueError(msg)
-    if not cfg.add_noise and (cfg.noise_corr or cfg.noise_bias_std):
-        logger.warning("noise_corr and noise_bias_std have no effect without add_noise=True")
+    env_core.check_hovering(cfg)
+
 
 class HoveringEnv(DirectRLEnv):
     cfg: HoveringEnvCfg
@@ -372,7 +299,7 @@ class HoveringEnv(DirectRLEnv):
         # last commanded actions, newest last; feeds the action history, the latency and the
         # action-rate penalty. Length >= 2 so the penalty always has a previous command.
         # Empty slots hold history_fill_value (-10), never sent to the controller.
-        buf_len = max(cfg.action_input_hist, self.delay_max_steps + 1, 2)
+        buf_len = env_core.command_buffer_length(cfg.action_input_hist, self.delay_max_steps)
         self.cmd_history = torch.full((n, buf_len, action_dim), cfg.history_fill_value, device=dev)
         self.delay_steps = torch.full((n,), self.delay_min_steps, dtype=torch.long, device=dev)
         # True: default command until the delayed action reaches the env
@@ -413,9 +340,8 @@ class HoveringEnv(DirectRLEnv):
         """Record the command; the controller gets the one sent ``delay_steps`` ago,
         or 0 during the warm-up hold (overridden by the hold force in _apply_action)."""
         commanded = actions.clamp(-1.0, 1.0)
-        self.cmd_history = torch.cat([self.cmd_history[:, 1:], commanded.unsqueeze(1)], dim=1)
-        slot = self.cmd_history.shape[1] - 1 - self.delay_steps  # [N], N = num_envs
-        delayed = self.cmd_history[self._env_idx, slot]          # [N, A], A = action_space: env i, slot[i]
+        self.cmd_history = env_core.push_command(self.cmd_history, commanded)
+        delayed = env_core.delayed_command(self.cmd_history, self.delay_steps, self._env_idx)  # [N, A]
         # _traj_rollout_idx = steps already taken this episode: steps 0..d-1 hold, step d gets c_0
         self._hold_cmd = self._traj_rollout_idx < self.delay_steps  # True: default command until the delayed action reaches the env
         if self.delay_max_steps > 0:
@@ -436,8 +362,7 @@ class HoveringEnv(DirectRLEnv):
 
         if mode in ("attitude", "body_rate"):
             # nominal setpoint; the thrust scale acts on the body only (_apply_action)
-            thrust_norm = (self._actions[:, 3] + 1.0) * 0.5  # [-1, 1] -> [0, 1]
-            thrust_ref = self._min_thrust + thrust_norm * (self._max_thrust - self._min_thrust)
+            thrust_ref = env_core.thrust_from_action_sym(self._actions[:, 3], self._min_thrust, self._max_thrust)
             self._thrust_pwm = (thrust_ref / self._ctrl.thrust_cmd_scale).unsqueeze(-1)
 
     def _apply_action(self):
@@ -484,11 +409,10 @@ class HoveringEnv(DirectRLEnv):
         if self.randomize_actuation:
             # the thrust T is already applied and the composers add up, so adding
             # (scale - 1) x T makes the body feel scale x T in total (body frame, like T)
-            composer.add_forces_and_torques(
-                forces=active * (self.thrust_scale - 1.0).view(-1, 1, 1) * self._thrust,
-                torques=active * (self.torque_scale - 1.0).view(-1, 1, 1) * self._moment,
-                body_ids=self._body_id,
+            force, torque = env_core.actuation_extra(
+                self._thrust, self._moment, self.thrust_scale, self.torque_scale, active
             )
+            composer.add_forces_and_torques(forces=force, torques=torque, body_ids=self._body_id)
         if self.cfg.wind_force_range[1] > 0.0:
             # with is_global=True, Isaac Lab rotates the world-frame force into the body frame
             composer.add_forces_and_torques(
@@ -511,17 +435,12 @@ class HoveringEnv(DirectRLEnv):
         obs = self.true_state
 
         if self.cfg.add_noise:
-            rho = self.cfg.noise_corr  # AR(1) with unit stationary variance; 0 = plain white noise
-            self.obs_noise_state = rho * self.obs_noise_state + (1.0 - rho * rho) ** 0.5 * torch.randn_like(obs)
+            self.obs_noise_state = env_core.ar1_step(self.obs_noise_state, self.cfg.noise_corr)
             obs = self.true_state + self.cfg.noise_std * self.obs_noise_state + self.obs_noise_bias  # out of place
 
-        new = obs.unsqueeze(1)
-        window = torch.cat([self.obs_window[:, 1:], new], dim=1)
-        self.obs_window = torch.where(self.obs_window_fresh[:, None, None], new.expand_as(window), window)
+        self.obs_window = env_core.push_obs_window(self.obs_window, obs, self.obs_window_fresh)
         self.obs_window_fresh[:] = False
-        # the M newest commands: M slots starting at slot L - M (M = 0 -> empty, adds nothing)
-        m = self.cfg.action_input_hist
-        act_hist = self.cmd_history.narrow(1, self.cmd_history.shape[1] - m, m)
+        act_hist = env_core.newest_commands(self.cmd_history, self.cfg.action_input_hist)
         return {"policy": torch.cat([self.obs_window.flatten(1), act_hist.flatten(1)], dim=-1)}
 
     def _get_rewards(self) -> torch.Tensor:
@@ -531,7 +450,7 @@ class HoveringEnv(DirectRLEnv):
         distance_to_goal_mapped = self._distance_reward(distance_to_goal)
         # on the *commanded* actions: the delayed ones the controller gets would credit each change d steps late;
         # 0 at the episode's first step, whose previous slot is the -10 fill, not a command
-        action_rate_sq = torch.sum(torch.square(self.cmd_history[:, -1] - self.cmd_history[:, -2]), dim=1)
+        action_rate_sq = env_core.command_rate_sq(self.cmd_history)
         action_rate_sq = torch.where(self._traj_rollout_idx == 0, 0.0, action_rate_sq)
         rewards = {
             "lin_vel": lin_vel * self.cfg.lin_vel_reward_scale * self.step_dt,
@@ -554,26 +473,23 @@ class HoveringEnv(DirectRLEnv):
 
     def _distance_reward(self, distance: torch.Tensor) -> torch.Tensor:
         """Distance-to-goal reward in [0, 1], 1 at the goal; shape set by distance_reward_shape."""
-        length = self._distance_reward_length()
-        if self.cfg.distance_reward_shape == "multiexp":
-            return torch.exp(-distance[:, None] / (length * self._distance_reward_scales)).mean(1)
-        return 1 - torch.tanh(distance / length)
+        return env_core.distance_reward(
+            distance, self.cfg.distance_reward_shape, self._distance_reward_length(), self._distance_reward_scales
+        )
 
     def _curriculum_progress(self) -> float | None:
         """Fraction in [0, 1] of the L curriculum done, or None when the curriculum is off."""
-        duration = int(round(self.cfg.distance_reward_curriculum_ratio * self.cfg.total_steps))
-        if duration <= 0:
-            return None
         # shortcut: common_step_counter restarts at 0 on --checkpoint resume and in play, so the schedule does too
-        return min(self.common_step_counter / duration, 1.0)
+        return env_core.curriculum_progress(
+            self.common_step_counter, self.cfg.distance_reward_curriculum_ratio, self.cfg.total_steps
+        )
 
     def _distance_reward_length(self) -> float:
         """Current L: L_0 * (L_min / L_0) ** progress, so L_0 at the start and L_min at the end; fixed when off."""
-        progress = self._curriculum_progress()
-        if progress is None:
-            return self.cfg.distance_reward_length
         cfg = self.cfg
-        return cfg.distance_reward_length * (cfg.distance_reward_length_min / cfg.distance_reward_length) ** progress
+        return env_core.curriculum_length(
+            cfg.distance_reward_length, cfg.distance_reward_length_min, self._curriculum_progress()
+        )
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self.max_episode_length - 1
@@ -635,21 +551,17 @@ class HoveringEnv(DirectRLEnv):
 
         # history/latency: fill action slots, draw this episode's d, flag the obs window for refill
         self.cmd_history[env_ids] = self.cfg.history_fill_value
-        self.delay_steps[env_ids] = torch.randint(self.delay_min_steps, self.delay_max_steps + 1, (n,), device=dev)
+        self.delay_steps[env_ids] = env_core.draw_delay(n, self.delay_min_steps, self.delay_max_steps, dev)
         self.obs_window_fresh[env_ids] = True
         self._hold_cmd[env_ids] = False
 
-        # sim-to-real randomisation; uniform_(a, a) gives exactly a
-        # noise state drawn from N(0, 1), not set to 0, so the noise is at full strength from the first step
-        self.obs_noise_state[env_ids] = torch.randn(n, self.true_state.shape[1], device=dev)
-        self.obs_noise_bias[env_ids] = self.cfg.noise_bias_std * torch.randn(n, self.true_state.shape[1], device=dev)
-        # wind: uniform strength in the range, uniform 3-D direction (normalised Gaussian vector)
-        direction = torch.randn(n, 3, device=dev)
-        direction = direction / direction.norm(dim=1, keepdim=True)
-        strength = torch.empty(n, 1, device=dev).uniform_(*self.cfg.wind_force_range)
-        self.wind_force_world[env_ids] = strength * direction
-        self.thrust_scale[env_ids] = torch.empty(n, device=dev).uniform_(*self.cfg.thrust_scale_range)
-        self.torque_scale[env_ids] = torch.empty(n, device=dev).uniform_(*self.cfg.torque_scale_range)
+        # sim-to-real randomisation (the order of the draws is part of a seeded run)
+        dim = self.true_state.shape[1]
+        self.obs_noise_state[env_ids] = env_core.draw_noise_state(n, dim, dev)
+        self.obs_noise_bias[env_ids] = env_core.draw_bias(n, dim, self.cfg.noise_bias_std, dev)
+        self.wind_force_world[env_ids] = env_core.draw_wind(n, self.cfg.wind_force_range, dev)
+        self.thrust_scale[env_ids] = env_core.draw_uniform(n, self.cfg.thrust_scale_range, dev)
+        self.torque_scale[env_ids] = env_core.draw_uniform(n, self.cfg.torque_scale_range, dev)
 
     def _log_step_response(self, env_ids: torch.Tensor): 
         length = self._traj_rollout_idx[env_ids]
@@ -662,12 +574,11 @@ class HoveringEnv(DirectRLEnv):
             **metrics,
         }
 
-        self.extras["log"]["Metrics/crash_rate"] = died.float().mean()
-        full = self.reset_time_outs[env_ids] & ~died & (length == self.episode_length_buf[env_ids])
-        for key in ("tau", "overshoot", "settling_time", "steady_state_error", "effort"):
-            mean = metrics[key][full].nanmean()
-            if torch.isfinite(mean):  # a NaN would poison skrl's mean over the whole write interval
-                self.extras["log"]["Metrics/" + key] = mean
+        self.extras["log"].update(env_core.episode_log_means(
+            metrics, died, self.reset_time_outs[env_ids], length, self.episode_length_buf[env_ids],
+            keys=("tau", "overshoot", "settling_time", "steady_state_error", "effort"),
+            skip_nan=True,  # a threshold never crossed in one episode
+        ))
 
     def _set_debug_vis_impl(self, debug_vis: bool):
         if debug_vis:
