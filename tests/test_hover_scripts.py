@@ -288,7 +288,7 @@ def test_exec_rate_thrust_mapping_is_measured_hover_and_uncapped_full_thrust(tmp
     """The policy's hover action gives the measured hover thrust, and +1 is always cflib's 100 %."""
     mod = load_script("exec_rate", monkeypatch)
     controller, _, _, _ = fly(mod, tmp_path, steps=2)
-    hover_action = 2 * controller._hover_norm - 1          # ~ -0.03 with the 0.5-1.53 range of rate_hovering.py
+    hover_action = 2 * controller._hover_norm - 1          # ~ -0.03 with the 0.5-1.53 range of RateHoveringEnvCfg
     assert controller._thrust_pct_from_action(hover_action) == pytest.approx(mod.HOVER_THRUST_PCT) == 77.0
     assert controller._thrust_pct_from_action(1.0) == 100.0
     assert controller._thrust_pct_from_action(-1.0) == pytest.approx(25.0)   # --min-thrust-pct default
@@ -319,7 +319,7 @@ def test_exec_rate_stop_during_takeoff_lands_and_never_flies_the_policy(tmp_path
 
 @pytest.mark.parametrize("name", list(PID_SCRIPTS))
 def test_feeds_window_and_action_history(name, tmp_path, monkeypatch):
-    """K=3, M=1, as vel_hovering._get_observations: frames oldest first, primed with copies
+    """K=3, M=1, as hovering_env._get_observations: frames oldest first, primed with copies
     of the first one, then the previous clamped command (zeros before the first)."""
     n_act = SCRIPTS[name][0]
     controller, _, agent, rows = fly(load_script(name, monkeypatch), tmp_path, steps=20,
@@ -605,11 +605,11 @@ def _module_constant(path, name):
 
 def test_exec_rate_thrust_range_matches_the_sim():
     """exec_rate.py maps the action over the range the policy was trained on."""
-    sim = os.path.join(HERE, "..", "source", "CrazyPlayGround", "CrazyPlayGround", "tasks", "direct", "hovering", "rate_hovering.py")
+    sim = os.path.join(HERE, "..", "source", "CrazyPlayGround", "CrazyPlayGround", "tasks", "direct", "hovering", "hovering_env.py")
     deploy = os.path.join(HERE, "..", "execution", "single_drone_exec", "hover", "exec_rate.py")
-    assert _module_constant(deploy, "MIN_THRUST_SCALE") == _class_attribute(sim, "QuadcopterEnvCfg", "min_thrust_scale")
+    assert _module_constant(deploy, "MIN_THRUST_SCALE") == _class_attribute(sim, "RateHoveringEnvCfg", "min_thrust_scale")
     phys = load_config(os.path.join(PKG, "controllers", "crazyflie.yaml")).physics
     sim_max = resolve_max_thrust_scale(
-        _class_attribute(sim, "QuadcopterEnvCfg", "max_thrust_scale"), phys.mass, phys.max_thrust
+        _class_attribute(sim, "RateHoveringEnvCfg", "max_thrust_scale"), phys.mass, phys.max_thrust
     )
     assert _module_constant(deploy, "MAX_THRUST_SCALE") == pytest.approx(sim_max, abs=1e-4)

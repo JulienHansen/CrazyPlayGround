@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 INTERVAL = 0.01          # 100 Hz, the policy step (sim dt=1/500, decimation=5)
-MAX_VEL = 1.0            # m/s, vel_hovering.py max_velocity
+MAX_VEL = 1.0            # m/s, VelHoveringEnvCfg.max_velocity
 KP, HOLD_MAX = 1.0, 0.3  # 1/s, m/s: holds the unexcited axes on target
 EXC_START_S = 3.0        # after excite_hover.py's GRACE_PERIOD: the z-floor watchdog is armed first
 EXC_MAX_AMP = 1.0        # m/s, MAX_VEL: the command is clamped there anyway

@@ -1,10 +1,19 @@
-"""Body-rate-controlled hovering: action [p, q, r, T] in [-1, 1]^4 into the rate loop of the cascade PID.
+"""Hovering environments for the Crazyflie: fly from a random spawn to a random goal and stay there.
 
-Rates = a[:3] * max_body_rate; thrust = T_min + (a[3] + 1) / 2 * (T_max - T_min), with
-T_min/T_max = min/max_thrust_scale * m*g, max_thrust_scale defaulting to the firmware cap
-drone.max_thrust / (m*g) = 1.5387. So a = 0 is a 1.02 * m*g climb, not hover, and
-empty action-history slots hold ``history_fill_value`` (-10), which the controller never sees.
-Defaults are the plain task: no noise, no DR; only the motor tau is drawn per episode.
+One env, four control modes, set by the config subclass (``control_mode``); the action a in [-1, 1]^A
+is a setpoint for one loop of the cascade PID:
+  - PosHoveringEnvCfg   A=3  target = pos_w + a * max_position_delta            -> position loop
+  - VelHoveringEnvCfg   A=3  vel_w = a * max_velocity                           -> velocity loop
+  - AttHoveringEnvCfg   A=4  roll/pitch = a[:2] * max_roll_pitch, yaw rate = a[2] * max_yaw_rate,
+                             thrust T(a[3])                                     -> attitude loop
+  - RateHoveringEnvCfg  A=4  body rates = a[:3] * max_body_rate, thrust T(a[3]) -> rate loop
+T(a) = T_min + (a + 1) / 2 * (T_max - T_min), T_min/T_max = min/max_thrust_scale * m*g, max_thrust_scale
+defaulting to the firmware cap drone.max_thrust / (m*g) = 1.5387, so a = 0 is a 1.02 * m*g climb.
+
+Observation frame: [lin_vel_b(3), desired_pos_b(3)] (6-D, Pos/Vel), plus [rot_mat(9), ang_vel_b(3)]
+with ``obs_attitude`` (18-D, Att/Rate). Empty action-history slots hold ``history_fill_value`` (-10),
+which the controller never sees. Defaults are the plain task: no noise, no DR; only the motor tau is
+drawn per episode.
 
 Distance reward shape: ``"tanh"`` (default, 1 - tanh(d / L), almost flat near the goal) or
 ``"multiexp"``, mean_k exp(-d / (L * scale_k)): a coarse pull from afar plus a fine peak near
@@ -17,8 +26,8 @@ Distance curriculum (``distance_reward_curriculum_ratio > 0``): L decays exponen
 
 Metrics: step response spawn -> goal (``step_response.py``) in ``Metrics/*`` and ``extras["step_metrics"]``; effort = mean ||c||^2 from 0.
 
-History and latency (off by default). Observation, oldest first: [obs_input_hist x 18-D frame,
-action_input_hist x 4 last commands]; at reset, copies of the first frame and ``history_fill_value``.
+History and latency (off by default). Observation, oldest first: [obs_input_hist x frame,
+action_input_hist x A last commands]; at reset, copies of the first frame and ``history_fill_value``.
 Command c_t reaches the controller at t + d, d ~ U{action_latency_steps, action_latency_max_steps}
 per episode. For the first d steps the drone is held at spawn by an exact m*g force (no controller,
 wind or actuation scaling; reward 0). Action rate: ||c_t - c_{t-1}||^2 on commands, 0 at step 0.
@@ -61,13 +70,20 @@ _DEFAULT_DRONE_CONFIG = str(
 )
 
 logger = logging.getLogger(__name__)
-BASE_OBS_DIM = 18  # [lin_vel_b(3), desired_pos_b(3), rot_mat(9), ang_vel_b(3)]
-ACTION_DIM = 4     # [p, q, r, T]
+POS_OBS_DIM = 6        # [lin_vel_b(3), desired_pos_b(3)]
+ATTITUDE_OBS_DIM = 12  # [rot_mat(9), ang_vel_b(3)], appended with obs_attitude
+CONTROL_MODES = ("position", "velocity", "attitude", "body_rate")
 
-class QuadcopterEnvWindow(BaseEnvWindow):
-    """Window manager for the Quadcopter environment."""
 
-    def __init__(self, env: QuadcopterEnv, window_name: str = "IsaacLab"):
+def base_obs_dim(cfg: HoveringEnvCfg) -> int:
+    """Size of one observation frame."""
+    return POS_OBS_DIM + (ATTITUDE_OBS_DIM if cfg.obs_attitude else 0)
+
+
+class HoveringEnvWindow(BaseEnvWindow):
+    """Window manager for the hovering environment."""
+
+    def __init__(self, env: HoveringEnv, window_name: str = "IsaacLab"):
         super().__init__(env, window_name)
         with self.ui_window_elements["main_vstack"]:
             with self.ui_window_elements["debug_frame"]:
@@ -75,21 +91,22 @@ class QuadcopterEnvWindow(BaseEnvWindow):
                     self._create_debug_vis_ui_element("targets", self.env)
 
 @configclass
-class QuadcopterEnvCfg(DirectRLEnvCfg):
+class HoveringEnvCfg(DirectRLEnvCfg):
+    """Shared hovering config; use one of the four mode subclasses below."""
+
     episode_length_s = 20.0
     decimation = 5
 
+    control_mode: str = "body_rate"  # one of CONTROL_MODES, set by the subclasses
+    obs_attitude: bool = True        # append rot_mat(9) and ang_vel_b(3) to the 6-D frame
     action_space = 4
-    observation_space = 18
+    observation_space = 18  # recomputed in HoveringEnv.__init__ from the history knobs
     state_space = 0
     debug_vis = True
 
-    max_body_rate = math.pi  # rad/s (~180 deg/s) max angular rate per axis
-    min_thrust_scale = 0.5   # fraction of hover thrust
-    max_thrust_scale: float | None = None  # fraction of hover thrust; None = drone.max_thrust / (m·g), the firmware cap (1.5387)
     history_fill_value: float = -10.0  # "no command" in empty action slots; outside [-1, 1], never sent to the controller
 
-    ui_window_class_type = QuadcopterEnvWindow
+    ui_window_class_type = HoveringEnvWindow
 
     drone_config_path: str = _DEFAULT_DRONE_CONFIG
     # startup event: PhysX body mass = drone.mass of this yaml (see crazyflie_events.py)
@@ -164,21 +181,75 @@ class QuadcopterEnvCfg(DirectRLEnvCfg):
     motor_tau_range: tuple[float, float] = (0.090, 0.134)
 
 
-def check_cfg(cfg: QuadcopterEnvCfg):
+@configclass
+class PosHoveringEnvCfg(HoveringEnvCfg):
+    episode_length_s = 10.0
+    control_mode: str = "position"
+    obs_attitude: bool = False
+    action_space = 3
+    observation_space = 6
+    max_position_delta: float = 0.1  # m, target offset from the current position at |a| = 1
+
+
+@configclass
+class VelHoveringEnvCfg(HoveringEnvCfg):
+    episode_length_s = 10.0
+    control_mode: str = "velocity"
+    obs_attitude: bool = False
+    action_space = 3
+    observation_space = 6
+    max_velocity: float = 1.0  # m/s per axis, world frame
+
+
+@configclass
+class AttHoveringEnvCfg(HoveringEnvCfg):
+    control_mode: str = "attitude"
+    action_space = 4
+    observation_space = 18
+    max_roll_pitch: float = 30.0 * math.pi / 180.0  # rad
+    max_yaw_rate: float = 90.0 * math.pi / 180.0    # rad/s
+    min_thrust_scale: float = 0.5  # fraction of hover thrust
+    max_thrust_scale: float | None = None  # fraction of hover thrust; None = drone.max_thrust / (m·g), the firmware cap (1.5387)
+
+
+@configclass
+class RateHoveringEnvCfg(HoveringEnvCfg):
+    control_mode: str = "body_rate"
+    action_space = 4
+    observation_space = 18
+    max_body_rate: float = math.pi  # rad/s (~180 deg/s) per axis
+    min_thrust_scale: float = 0.5   # fraction of hover thrust
+    max_thrust_scale: float | None = None  # fraction of hover thrust; None = drone.max_thrust / (m·g), the firmware cap (1.5387)
+
+
+def check_cfg(cfg: HoveringEnvCfg):
     """Reject knob values that can't work. Called by the env constructor, after Hydra overrides."""
+    if cfg.control_mode not in CONTROL_MODES:
+        raise ValueError(f"control_mode must be one of {CONTROL_MODES}, got {cfg.control_mode!r}")
     tau_lo, tau_hi = cfg.motor_tau_range
     wind_lo, wind_hi = cfg.wind_force_range
     thrust_lo, thrust_hi = cfg.thrust_scale_range
     torque_lo, torque_hi = cfg.torque_scale_range
-    checks = [
-        (cfg.max_body_rate > 0.0, f"max_body_rate must be > 0, got {cfg.max_body_rate}"),
-        (
+    mode = cfg.control_mode
+    checks = []
+    if mode == "position":
+        checks.append((cfg.max_position_delta > 0.0, f"max_position_delta must be > 0, got {cfg.max_position_delta}"))
+    elif mode == "velocity":
+        checks.append((cfg.max_velocity > 0.0, f"max_velocity must be > 0, got {cfg.max_velocity}"))
+    elif mode == "attitude":
+        checks.append((cfg.max_roll_pitch > 0.0, f"max_roll_pitch must be > 0, got {cfg.max_roll_pitch}"))
+        checks.append((cfg.max_yaw_rate >= 0.0, f"max_yaw_rate must be >= 0, got {cfg.max_yaw_rate}"))
+    elif mode == "body_rate":
+        checks.append((cfg.max_body_rate > 0.0, f"max_body_rate must be > 0, got {cfg.max_body_rate}"))
+    if mode in ("attitude", "body_rate"):
+        checks.append((
             # max None is derived from the yaml cap (> 1) and checked against it in __init__
             0.0 < cfg.min_thrust_scale <= 1.0
             and (cfg.max_thrust_scale is None or 1.0 <= cfg.max_thrust_scale),
             "thrust scales must satisfy 0 < min_thrust_scale <= 1 <= max_thrust_scale, "
             f"got ({cfg.min_thrust_scale}, {cfg.max_thrust_scale})",
-        ),
+        ))
+    checks += [
         (0.0 <= tau_lo <= tau_hi, f"motor_tau_range must satisfy 0 <= min <= max, got {cfg.motor_tau_range}"),
         (0.0 <= cfg.noise_corr < 1.0, f"noise_corr must be in [0, 1), got {cfg.noise_corr}"),
         (cfg.noise_bias_std >= 0.0, f"noise_bias_std must be >= 0, got {cfg.noise_bias_std}"),
@@ -228,14 +299,15 @@ def check_cfg(cfg: QuadcopterEnvCfg):
     if not cfg.add_noise and (cfg.noise_corr or cfg.noise_bias_std):
         logger.warning("noise_corr and noise_bias_std have no effect without add_noise=True")
 
-class QuadcopterEnv(DirectRLEnv):
-    cfg: QuadcopterEnvCfg
+class HoveringEnv(DirectRLEnv):
+    cfg: HoveringEnvCfg
 
-    def __init__(self, cfg: QuadcopterEnvCfg, render_mode: str | None = None, **kwargs):
+    def __init__(self, cfg: HoveringEnvCfg, render_mode: str | None = None, **kwargs):
         # Hydra applies CLI overrides after the cfg is built, so validate and size the
         # spaces here; a wrong size makes skrl silently reshape [N, D] into [N*x, D/x].
         check_cfg(cfg)
-        cfg.observation_space = BASE_OBS_DIM * cfg.obs_input_hist + ACTION_DIM * cfg.action_input_hist
+        frame_dim, action_dim = base_obs_dim(cfg), cfg.action_space
+        cfg.observation_space = frame_dim * cfg.obs_input_hist + action_dim * cfg.action_input_hist
         super().__init__(cfg, render_mode, **kwargs)
 
         self._actions = torch.zeros(self.num_envs, gym.spaces.flatdim(self.single_action_space), device=self.device)
@@ -271,27 +343,37 @@ class QuadcopterEnv(DirectRLEnv):
         )
 
         self._hover_thrust = drone_cfg.physics.mass * 9.81
-        self._min_thrust = self.cfg.min_thrust_scale * self._hover_thrust
-        self._max_thrust_scale = resolve_max_thrust_scale(
-            self.cfg.max_thrust_scale, drone_cfg.physics.mass, drone_cfg.physics.max_thrust
-        )
-        self._max_thrust = self._max_thrust_scale * self._hover_thrust
-
-        self._rate_ref = torch.zeros(self.num_envs, 3, device=self.device)
-        self._thrust_pwm = torch.zeros(self.num_envs, 1, device=self.device)
+        mode = self.cfg.control_mode
+        # per-mode setpoints, written by _pre_physics_step and read by _apply_action
+        if mode == "position":
+            self._target_pos = torch.zeros(n, 3, device=dev)  # world frame, m
+        elif mode == "velocity":
+            self._ref_vel = torch.zeros(n, 3, device=dev)  # world frame, m/s
+        elif mode == "attitude":
+            self._att_ref = torch.zeros(n, 3, device=dev)  # roll, pitch, yaw (unused), rad
+            self._yaw_rate_ref = torch.zeros(n, 1, device=dev)  # rad/s
+        elif mode == "body_rate":
+            self._rate_ref = torch.zeros(n, 3, device=dev)  # body frame, rad/s
+        if mode in ("attitude", "body_rate"):
+            self._min_thrust = self.cfg.min_thrust_scale * self._hover_thrust
+            self._max_thrust_scale = resolve_max_thrust_scale(
+                self.cfg.max_thrust_scale, drone_cfg.physics.mass, drone_cfg.physics.max_thrust
+            )
+            self._max_thrust = self._max_thrust_scale * self._hover_thrust
+            self._thrust_pwm = torch.zeros(n, 1, device=dev)
 
         self._distance_reward_scales = torch.tensor(self.cfg.distance_reward_scales, device=self.device)
 
         self.delay_min_steps = cfg.action_latency_steps
         self.delay_max_steps = max(cfg.action_latency_steps, cfg.action_latency_max_steps)
-        self.obs_window = torch.zeros(n, cfg.obs_input_hist, BASE_OBS_DIM, device=dev)
+        self.obs_window = torch.zeros(n, cfg.obs_input_hist, frame_dim, device=dev)
         # True for envs just reset: _get_observations refills their window (see its docstring)
         self.obs_window_fresh = torch.ones(n, dtype=torch.bool, device=dev)
         # last commanded actions, newest last; feeds the action history, the latency and the
         # action-rate penalty. Length >= 2 so the penalty always has a previous command.
-        # Empty slots hold history_fill_value (-10), never sent to the controller: a = 0 is a climb.
+        # Empty slots hold history_fill_value (-10), never sent to the controller.
         buf_len = max(cfg.action_input_hist, self.delay_max_steps + 1, 2)
-        self.cmd_history = torch.full((n, buf_len, ACTION_DIM), cfg.history_fill_value, device=dev)
+        self.cmd_history = torch.full((n, buf_len, action_dim), cfg.history_fill_value, device=dev)
         self.delay_steps = torch.full((n,), self.delay_min_steps, dtype=torch.long, device=dev)
         # True: default command until the delayed action reaches the env
         self._hold_cmd = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -301,10 +383,10 @@ class QuadcopterEnv(DirectRLEnv):
         self._hold_force = self._robot.root_physx_view.get_masses().sum(dim=1).to(dev) * gravity  # [N], N
 
         # sim-to-real randomisation, redrawn at every reset (see _reset_idx)
-        self.true_state = torch.zeros(n, BASE_OBS_DIM, device=dev)  # clean 18-D frame, before the DR noise and bias
+        self.true_state = torch.zeros(n, frame_dim, device=dev)  # clean frame, before the DR noise and bias
 
-        self.obs_noise_state = torch.randn(n, BASE_OBS_DIM, device=dev)
-        self.obs_noise_bias = torch.zeros(n, BASE_OBS_DIM, device=dev)
+        self.obs_noise_state = torch.randn(n, frame_dim, device=dev)
+        self.obs_noise_bias = torch.zeros(n, frame_dim, device=dev)
         self.wind_force_world = torch.zeros(n, 3, device=dev)  # (num_envs, 3), world frame, N
         self.thrust_scale = torch.ones(n, device=dev)
         self.torque_scale = torch.ones(n, device=dev)
@@ -333,20 +415,30 @@ class QuadcopterEnv(DirectRLEnv):
         commanded = actions.clamp(-1.0, 1.0)
         self.cmd_history = torch.cat([self.cmd_history[:, 1:], commanded.unsqueeze(1)], dim=1)
         slot = self.cmd_history.shape[1] - 1 - self.delay_steps  # [N], N = num_envs
-        delayed = self.cmd_history[self._env_idx, slot]          # [N, A], A = ACTION_DIM: env i, slot[i]
+        delayed = self.cmd_history[self._env_idx, slot]          # [N, A], A = action_space: env i, slot[i]
         # _traj_rollout_idx = steps already taken this episode: steps 0..d-1 hold, step d gets c_0
         self._hold_cmd = self._traj_rollout_idx < self.delay_steps  # True: default command until the delayed action reaches the env
         if self.delay_max_steps > 0:
             self._hold_ids = self._hold_cmd.nonzero().squeeze(-1)  # once per policy step, not per physics step
         self._actions = torch.where(self._hold_cmd.unsqueeze(-1), 0.0, delayed)
 
-        # Body rates: scale [-1, 1] to [-max_body_rate, max_body_rate] rad/s
-        self._rate_ref = self._actions[:, :3] * self.cfg.max_body_rate
+        mode = self.cfg.control_mode
+        if mode == "position":
+            self._target_pos = self._robot.data.root_pos_w + self._actions * self.cfg.max_position_delta
+        elif mode == "velocity":
+            self._ref_vel = self._actions * self.cfg.max_velocity
+        elif mode == "attitude":
+            roll_pitch = self._actions[:, :2] * self.cfg.max_roll_pitch
+            self._att_ref = torch.cat([roll_pitch, torch.zeros_like(roll_pitch[:, :1])], dim=-1)
+            self._yaw_rate_ref = (self._actions[:, 2] * self.cfg.max_yaw_rate).unsqueeze(-1)
+        elif mode == "body_rate":
+            self._rate_ref = self._actions[:, :3] * self.cfg.max_body_rate
 
-        # nominal setpoint; the thrust scale acts on the body only (_apply_action)
-        thrust_normalized = (self._actions[:, 3] + 1.0) * 0.5  # map [-1,1] -> [0,1]
-        thrust_ref = self._min_thrust + thrust_normalized * (self._max_thrust - self._min_thrust)
-        self._thrust_pwm = (thrust_ref / self._ctrl.thrust_cmd_scale).unsqueeze(-1)
+        if mode in ("attitude", "body_rate"):
+            # nominal setpoint; the thrust scale acts on the body only (_apply_action)
+            thrust_norm = (self._actions[:, 3] + 1.0) * 0.5  # [-1, 1] -> [0, 1]
+            thrust_ref = self._min_thrust + thrust_norm * (self._max_thrust - self._min_thrust)
+            self._thrust_pwm = (thrust_ref / self._ctrl.thrust_cmd_scale).unsqueeze(-1)
 
     def _apply_action(self):
         """Controller thrust and moment x actuation scale, plus wind; held envs get exactly m*g.
@@ -364,13 +456,18 @@ class QuadcopterEnv(DirectRLEnv):
             dim=-1,
         )
 
-        thrust, moment = self._ctrl(
-            root_state,
-            target_body_rates=self._rate_ref,
-            thrust_cmd=self._thrust_pwm,
-            command_level="body_rate",
-            body_rates_in_body_frame=True,
-        )
+        mode = self.cfg.control_mode
+        if mode == "position":
+            setpoint = {"target_pos": self._target_pos}
+        elif mode == "velocity":
+            setpoint = {"target_vel": self._ref_vel}
+        elif mode == "attitude":
+            setpoint = {
+                "target_attitude": self._att_ref, "target_yaw_rate": self._yaw_rate_ref, "thrust_cmd": self._thrust_pwm,
+            }
+        else:  # body_rate
+            setpoint = {"target_body_rates": self._rate_ref, "thrust_cmd": self._thrust_pwm}
+        thrust, moment = self._ctrl(root_state, command_level=mode, body_rates_in_body_frame=True, **setpoint)
 
         self._thrust[:, 0, 2] = thrust.squeeze(-1)
         self._moment[:, 0, :] = moment
@@ -399,25 +496,18 @@ class QuadcopterEnv(DirectRLEnv):
             )
 
     def _get_observations(self) -> dict:
-        """18-D frame (+ noise) shifted into the K-frame window, then the M last commands appended.
+        """6-D or 18-D frame (+ noise) shifted into the K-frame window, then the M last commands appended.
         Just-reset envs get K copies of their first frame (done here: step() resets before observing)."""
         desired_pos_b, _ = subtract_frame_transforms(
             self._robot.data.root_pos_w,
             self._robot.data.root_quat_w,
             self._desired_pos_w,
         )
-
-        rot_mat = matrix_from_quat(self._robot.data.root_quat_w).reshape(self.num_envs, 9)
-
-        self.true_state = torch.cat(
-            [
-                self._robot.data.root_lin_vel_b,
-                desired_pos_b,
-                rot_mat,
-                self._robot.data.root_ang_vel_b,
-            ],
-            dim=-1,
-        )
+        frame = [self._robot.data.root_lin_vel_b, desired_pos_b]
+        if self.cfg.obs_attitude:
+            rot_mat = matrix_from_quat(self._robot.data.root_quat_w).reshape(self.num_envs, 9)
+            frame += [rot_mat, self._robot.data.root_ang_vel_b]
+        self.true_state = torch.cat(frame, dim=-1)
         obs = self.true_state
 
         if self.cfg.add_noise:
@@ -551,8 +641,8 @@ class QuadcopterEnv(DirectRLEnv):
 
         # sim-to-real randomisation; uniform_(a, a) gives exactly a
         # noise state drawn from N(0, 1), not set to 0, so the noise is at full strength from the first step
-        self.obs_noise_state[env_ids] = torch.randn(n, BASE_OBS_DIM, device=dev)
-        self.obs_noise_bias[env_ids] = self.cfg.noise_bias_std * torch.randn(n, BASE_OBS_DIM, device=dev)
+        self.obs_noise_state[env_ids] = torch.randn(n, self.true_state.shape[1], device=dev)
+        self.obs_noise_bias[env_ids] = self.cfg.noise_bias_std * torch.randn(n, self.true_state.shape[1], device=dev)
         # wind: uniform strength in the range, uniform 3-D direction (normalised Gaussian vector)
         direction = torch.randn(n, 3, device=dev)
         direction = direction / direction.norm(dim=1, keepdim=True)

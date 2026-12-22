@@ -13,10 +13,10 @@ from . import agents
 
 gym.register(
     id="Vel-Hovering",
-    entry_point=f"{__name__}.vel_hovering:QuadcopterEnv",
+    entry_point=f"{__name__}.hovering_env:HoveringEnv",
     disable_env_checker=True,
     kwargs={
-        "env_cfg_entry_point": f"{__name__}.vel_hovering:QuadcopterEnvCfg",
+        "env_cfg_entry_point": f"{__name__}.hovering_env:VelHoveringEnvCfg",
         "rl_games_cfg_entry_point": f"{agents.__name__}:rl_games_ppo_cfg.yaml",
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
         "skrl_amp_cfg_entry_point": f"{agents.__name__}:skrl_amp_cfg.yaml",
@@ -29,10 +29,10 @@ gym.register(
 
 gym.register(
     id="Pos-Hovering",
-    entry_point=f"{__name__}.pos_hovering:QuadcopterEnv",
+    entry_point=f"{__name__}.hovering_env:HoveringEnv",
     disable_env_checker=True,
     kwargs={
-        "env_cfg_entry_point": f"{__name__}.pos_hovering:QuadcopterEnvCfg",
+        "env_cfg_entry_point": f"{__name__}.hovering_env:PosHoveringEnvCfg",
         "rl_games_cfg_entry_point": f"{agents.__name__}:rl_games_ppo_cfg.yaml",
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
         "skrl_amp_cfg_entry_point": f"{agents.__name__}:skrl_amp_cfg.yaml",
@@ -45,10 +45,10 @@ gym.register(
 
 gym.register(
     id="Att-Hovering",
-    entry_point=f"{__name__}.att_hovering:QuadcopterEnv",
+    entry_point=f"{__name__}.hovering_env:HoveringEnv",
     disable_env_checker=True,
     kwargs={
-        "env_cfg_entry_point": f"{__name__}.att_hovering:QuadcopterEnvCfg",
+        "env_cfg_entry_point": f"{__name__}.hovering_env:AttHoveringEnvCfg",
         "rl_games_cfg_entry_point": f"{agents.__name__}:rl_games_ppo_cfg.yaml",
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
         "skrl_amp_cfg_entry_point": f"{agents.__name__}:skrl_amp_cfg.yaml",
@@ -61,10 +61,10 @@ gym.register(
 
 gym.register(
     id="Rate-Hovering",
-    entry_point=f"{__name__}.rate_hovering:QuadcopterEnv",
+    entry_point=f"{__name__}.hovering_env:HoveringEnv",
     disable_env_checker=True,
     kwargs={
-        "env_cfg_entry_point": f"{__name__}.rate_hovering:QuadcopterEnvCfg",
+        "env_cfg_entry_point": f"{__name__}.hovering_env:RateHoveringEnvCfg",
         "rl_games_cfg_entry_point": f"{agents.__name__}:rl_games_ppo_cfg.yaml",
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
         "skrl_amp_cfg_entry_point": f"{agents.__name__}:skrl_amp_cfg.yaml",
@@ -74,18 +74,3 @@ gym.register(
         "sb3_cfg_entry_point": f"{agents.__name__}:sb3_ppo_cfg.yaml",
     },
 )
-
-gym.register(
-    id="Test-Hovering",
-    entry_point=f"{__name__}.test_hovering:TestHoveringEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{__name__}.test_hovering:TestHoveringEnvCfg",
-        "skrl_cfg_entry_point": f"{agents.__name__}:skrl_ppo_cfg.yaml",
-    },
-)
-
-
-
-
-
