@@ -1,7 +1,8 @@
 """Checks for the tracking env's observation/action history, command latency and action-rate
 penalty (#53), its sim-to-real randomisation: observation noise, wind, thrust/torque scaling (#54),
-its tracking metrics and trajectory clock (#56), and its distance-reward shapes (#69), in velocity
-(3-D action) and attitude (4-D action) mode, and the knobs-off defaults.
+its tracking metrics and trajectory clock (#56), its distance-reward shapes (#69) and its per-episode
+motor time constant, in velocity (3-D action), attitude and body-rate (4-D action) mode, and the
+knobs-off defaults.
 
 Run (from CrazyPlayGround/, needs Isaac Sim and a GPU):
     python -m pytest source/CrazyPlayGround/test/test_tracking_env.py -v
@@ -21,13 +22,18 @@ from isaaclab.utils.math import quat_apply_inverse, subtract_frame_transforms  #
 
 from CrazyPlayGround.tasks.direct.track.tracking_env import (  # noqa: E402
     AttTrackingEnvCfg,
+    RateTrackingEnvCfg,
     TrackingEnv,
     VelTrackingEnvCfg,
 )
 
 N, K, M = 4, 3, 2
 D = 22  # observation-step size with the default future_traj_steps=4
-MODES = [pytest.param(VelTrackingEnvCfg, id="vel"), pytest.param(AttTrackingEnvCfg, id="att")]
+MODES = [
+    pytest.param(VelTrackingEnvCfg, id="vel"),
+    pytest.param(AttTrackingEnvCfg, id="att"),
+    pytest.param(RateTrackingEnvCfg, id="rate"),
+]
 
 
 def make_env(cfg_cls, num_envs: int = N, **knobs) -> TrackingEnv:
@@ -93,6 +99,13 @@ def start(env):
         (AttTrackingEnvCfg, {"min_thrust_scale": 1.2}),
         (AttTrackingEnvCfg, {"max_thrust_scale": 0.9}),
         (AttTrackingEnvCfg, {"min_thrust_scale": 0.0}),
+        (RateTrackingEnvCfg, {"max_body_rate": 0.0}),
+        (RateTrackingEnvCfg, {"min_thrust_scale": 1.2}),
+        (RateTrackingEnvCfg, {"max_thrust_scale": 0.9}),
+        (VelTrackingEnvCfg, {"motor_tau_range": (0.09, 0.05)}),
+        (VelTrackingEnvCfg, {"motor_tau_range": (-0.01, 0.05)}),
+        (VelTrackingEnvCfg, {"motor_tau_down_range": (0.12, 0.05)}),
+        (VelTrackingEnvCfg, {"motor_tau_down_range": (-0.01, 0.05)}),
         (VelTrackingEnvCfg, {"noise_std": -0.01}),
         (VelTrackingEnvCfg, {"noise_corr": 1.0}),
         (VelTrackingEnvCfg, {"noise_bias_std": -0.1}),
@@ -312,6 +325,70 @@ def test_att_history_resets_to_hover():
                 assert not torch.allclose(env._thrust_pwm, torch.full_like(env._thrust_pwm, hover_pwm))
     finally:
         env.close()
+
+
+def test_rate_history_resets_to_hover():
+    d = 3
+    env = make_env(RateTrackingEnvCfg, action_latency_steps=d)
+    try:
+        cfg = env.cfg
+        # inverse of the thrust map T = T_min + (a + 1) / 2 * (T_max - T_min), at T = m*g
+        expected = 2.0 * (1.0 - cfg.min_thrust_scale) / (env._max_thrust_scale - cfg.min_thrust_scale) - 1.0
+        start(env)
+        torch.testing.assert_close(env.cmd_history[..., 3], torch.full_like(env.cmd_history[..., 3], expected))
+        assert not env.cmd_history[..., :3].any()
+
+        hover_pwm = env._hover_thrust / env._ctrl.thrust_cmd_scale
+        for t in range(1, d + 2):
+            env.step(rand_cmd(env))
+            if t <= d:  # the controller still gets the reset fill: hover thrust, zero body rates
+                torch.testing.assert_close(env._thrust_pwm, torch.full_like(env._thrust_pwm, hover_pwm))
+                assert not env._rate_ref.any()
+            else:  # the first real command arrives
+                assert not torch.allclose(env._thrust_pwm, torch.full_like(env._thrust_pwm, hover_pwm))
+                assert env._rate_ref.any()
+    finally:
+        env.close()
+
+
+def motor_tau(env) -> tuple[torch.Tensor, torch.Tensor]:
+    """(num_envs,) spin-up and spin-down time constants [s], recovered from the motor chain's
+    blends 1 - exp(-dt / tau)."""
+    chain = env._ctrl.motor_chain
+    return tuple(-chain.dt / torch.log1p(-blend[:, 0]) for blend in (chain.blend_up, chain.blend_down))
+
+
+@pytest.mark.parametrize("cfg_cls", MODES)
+def test_motor_tau_drawn_per_episode(cfg_cls):
+    (lo, hi), (down_lo, down_hi) = (0.025, 0.05), (0.05, 0.12)
+    env = make_env(cfg_cls, motor_tau_range=(lo, hi), motor_tau_down_range=(down_lo, down_hi))
+    try:
+        start(env)
+        tau, tau_down = motor_tau(env)
+        assert ((tau >= lo - 1e-4) & (tau <= hi + 1e-4)).all()
+        assert ((tau_down >= down_lo - 1e-4) & (tau_down <= down_hi + 1e-4)).all()
+        for t in (tau, tau_down):
+            assert not torch.allclose(t, t[0].expand_as(t))  # one draw per env
+
+        # env 0 resets: new taus; the others keep theirs for the whole episode
+        env.episode_length_buf[0] = env.max_episode_length - 1
+        env.step(rand_cmd(env))
+        assert env.reset_buf.tolist() == [True] + [False] * (N - 1)
+        for old, new in zip((tau, tau_down), motor_tau(env)):
+            assert not torch.isclose(new[0], old[0])
+            torch.testing.assert_close(new[1:], old[1:])
+    finally:
+        env.close()
+
+    # (t, t) fixes a time constant (crazyflie.yaml tau_up / tau_down); None: tau_down = tau_up
+    for down_range, expected_down in (((0.1029, 0.1029), 0.1029), (None, 0.1117)):
+        env = make_env(cfg_cls, motor_tau_range=(0.1117, 0.1117), motor_tau_down_range=down_range)
+        try:
+            start(env)
+            for t, expected in zip(motor_tau(env), (0.1117, expected_down)):
+                torch.testing.assert_close(t, torch.full((N,), expected, device=env.device), atol=1e-5, rtol=0)
+        finally:
+            env.close()
 
 
 @pytest.mark.parametrize("rho", [0.0, 0.9])

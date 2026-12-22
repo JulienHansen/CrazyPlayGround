@@ -5,10 +5,11 @@
 
 """Trajectory-tracking environments for the Crazyflie drone.
 
-Three control modes are provided via sub-configs:
-  - PosTrackingEnvCfg  action_space=3  (position delta)
-  - VelTrackingEnvCfg  action_space=3  (velocity setpoint)
-  - AttTrackingEnvCfg  action_space=4  (roll, pitch, yaw_rate, thrust)
+Four control modes are provided via sub-configs:
+  - PosTrackingEnvCfg   action_space=3  (position delta)
+  - VelTrackingEnvCfg   action_space=3  (velocity setpoint)
+  - AttTrackingEnvCfg   action_space=4  (roll, pitch, yaw_rate, thrust)
+  - RateTrackingEnvCfg  action_space=4  (roll, pitch, yaw body rates, thrust)
 
 Observation, identical across all modes, with F = future_traj_steps and A = action_space:
   [obs_input_hist x (rpos_1..F, lin_vel_b, ang_vel_b, quat), action_input_hist x action(A)]
@@ -23,8 +24,10 @@ Commands: the policy output is clamped to [-1, 1] (the commanded action) and pus
 history buffer. The controller gets the command sent ``delay_steps`` policy steps ago, drawn per
 episode in [action_latency_steps, max(action_latency_steps, action_latency_max_steps)]. The
 action history in the observation and the action-rate penalty use the commanded actions. At reset
-the history is filled with the hover command: zeros for Pos/Vel, and for Att a thrust channel of
-(hover - min) / (max - min) thrust, so delayed steps mean hover, not free fall.
+the history is filled with the hover command: zeros for Pos/Vel, for Att a thrust channel of
+(hover - min) / (max - min) thrust, and for Rate zero rates and a thrust channel of
+2 (hover - min) / (max - min) - 1 (Rate maps thrust from [-1, 1], as Rate-Hovering), so delayed
+steps mean hover, not free fall.
 
 Observation noise (``add_noise=True``): each observation step becomes
 ``true + noise_std * state + bias``, with ``state`` an AR(1) process of unit variance and
@@ -38,6 +41,10 @@ top of the controller's thrust.
 Actuation randomisation: per episode, the thrust and moment that reach the body are the
 controller's output times random factors; the cascade PID still assumes nominal motors, so the
 policy has to absorb the mismatch.
+
+Motor lag: the spin-up and spin-down time constants of the firmware motor chain are drawn per
+episode, independently, from ``motor_tau_range`` and ``motor_tau_down_range``, in every mode
+(``motor_tau_down_range=None``: spin-down = spin-up, as Vel/Rate-Hovering).
 
 Clock: the trajectory follows ``episode_step``, the policy steps since the env's last reset, not
 ``episode_length_buf``, which the first reset randomises to spread the time-outs. Every episode,
@@ -190,6 +197,10 @@ class TrackingEnvCfg(DirectRLEnvCfg):
     # scale x the controller output (battery sag, worn props, build differences).
     thrust_scale_range: tuple[float, float] = (1.0, 1.0)
     torque_scale_range: tuple[float, float] = (1.0, 1.0)
+    # motor time constants [s], drawn uniformly per episode: spin-up, spin-down (None: = spin-up),
+    # fitted on real flights; old default (0.090, 0.134), None
+    motor_tau_range: tuple[float, float] = (0.025, 0.05)
+    motor_tau_down_range: tuple[float, float] | None = (0.08, 0.12)
 
     drone_config_path: str = _DEFAULT_DRONE_CONFIG
     # startup event: PhysX body mass = drone.mass of this yaml (see crazyflie_events.py)
@@ -216,9 +227,19 @@ class AttTrackingEnvCfg(TrackingEnvCfg):
     min_thrust_scale: float = 0.5
     max_thrust_scale: float | None = None  # fraction of hover thrust; None = drone.max_thrust / (m·g), the firmware cap (1.5387)
 
+@configclass
+class RateTrackingEnvCfg(TrackingEnvCfg):
+    action_space: int = 4
+    control_mode: str = "body_rate"
+    max_body_rate: float = math.pi   # rad/s (~180 deg/s) per axis
+    min_thrust_scale: float = 0.5    # fraction of hover thrust
+    max_thrust_scale: float | None = None  # fraction of hover thrust; None = drone.max_thrust / (m·g), the firmware cap (1.5387)
+
 def check_cfg(cfg: TrackingEnvCfg):
     """Reject knob values that can't work. Called by the env constructor, after Hydra overrides.
     """
+    tau_lo, tau_hi = cfg.motor_tau_range
+    tau_down_lo, tau_down_hi = cfg.motor_tau_down_range or (0.0, 0.0)
     wind_lo, wind_hi = cfg.wind_force_range
     thrust_lo, thrust_hi = cfg.thrust_scale_range
     torque_lo, torque_hi = cfg.torque_scale_range
@@ -240,6 +261,11 @@ def check_cfg(cfg: TrackingEnvCfg):
         (0.0 <= wind_lo <= wind_hi, f"wind_force_range must satisfy 0 <= min <= max, got {cfg.wind_force_range}"),
         (0.0 < thrust_lo <= thrust_hi, f"thrust_scale_range must satisfy 0 < min <= max, got {cfg.thrust_scale_range}"),
         (0.0 < torque_lo <= torque_hi, f"torque_scale_range must satisfy 0 < min <= max, got {cfg.torque_scale_range}"),
+        (0.0 <= tau_lo <= tau_hi, f"motor_tau_range must satisfy 0 <= min <= max, got {cfg.motor_tau_range}"),
+        (
+            0.0 <= tau_down_lo <= tau_down_hi,
+            f"motor_tau_down_range must be None or satisfy 0 <= min <= max, got {cfg.motor_tau_down_range}",
+        ),
         (
             cfg.distance_reward_shape in ("tanh", "exp", "multiexp"),
             f"distance_reward_shape must be 'tanh', 'exp' or 'multiexp', got {cfg.distance_reward_shape!r}",
@@ -257,14 +283,17 @@ def check_cfg(cfg: TrackingEnvCfg):
             f"traj_phase_range must satisfy min <= max, got {cfg.traj_phase_range}",
         ),
     ]
-    if getattr(cfg, "control_mode", None) == "attitude":
-        # the hover command (history reset value) must be a reachable thrust in [0, 1];
+    mode = getattr(cfg, "control_mode", None)
+    if mode in ("attitude", "body_rate"):
+        # the hover command (history reset value) must be a reachable thrust;
         # max None is derived from the yaml cap (> 1) and checked against it in __init__
         lo, hi = cfg.min_thrust_scale, cfg.max_thrust_scale
         checks.append(
             (0.0 < lo <= 1.0 and (hi is None or (1.0 <= hi and lo < hi)),
              f"min/max_thrust_scale must satisfy 0 < min <= 1 <= max and min < max, got {lo} / {hi}")
         )
+    if mode == "body_rate":
+        checks.append((cfg.max_body_rate > 0.0, f"max_body_rate must be > 0, got {cfg.max_body_rate}"))
     for ok, msg in checks:
         if not ok:
             raise ValueError(msg)
@@ -300,9 +329,7 @@ class TrackingEnv(DirectRLEnv):
 
         self._hover_thrust = drone_cfg.physics.mass * 9.81
 
-        if self.cfg.control_mode == "attitude":
-            self._att_ref      = torch.zeros(self.num_envs, 3, device=self.device)
-            self._yaw_rate_ref = torch.zeros(self.num_envs, 1, device=self.device)
+        if self.cfg.control_mode in ("attitude", "body_rate"):
             self._thrust_pwm   = torch.zeros(self.num_envs, 1, device=self.device)
             self._max_thrust_scale = resolve_max_thrust_scale(
                 self.cfg.max_thrust_scale, drone_cfg.physics.mass, drone_cfg.physics.max_thrust
@@ -310,11 +337,20 @@ class TrackingEnv(DirectRLEnv):
             self._min_thrust = self.cfg.min_thrust_scale * self._hover_thrust
             self._max_thrust = self._max_thrust_scale * self._hover_thrust
 
-        # command that holds the drone in place, used to fill the command history at reset:
-        # zero position delta / velocity, and for Att zero attitude and yaw rate with hover thrust
+        if self.cfg.control_mode == "attitude":
+            self._att_ref      = torch.zeros(self.num_envs, 3, device=self.device)
+            self._yaw_rate_ref = torch.zeros(self.num_envs, 1, device=self.device)
+
+        if self.cfg.control_mode == "body_rate":
+            self._rate_ref = torch.zeros(self.num_envs, 3, device=self.device)  # body frame, rad/s
+
+        # hover command, filling the command history at reset: all zeros, except the thrust channel
+        # of Att/Rate, set to hover thrust
         self._hover_cmd = torch.zeros(action_dim, device=dev)
         if self.cfg.control_mode == "attitude":
             self._hover_cmd[3] = (self._hover_thrust - self._min_thrust) / (self._max_thrust - self._min_thrust)
+        elif self.cfg.control_mode == "body_rate":  # inverse of T = T_min + (a + 1) / 2 * (T_max - T_min)
+            self._hover_cmd[3] = 2.0 * (self._hover_thrust - self._min_thrust) / (self._max_thrust - self._min_thrust) - 1.0
 
         if self.cfg.control_mode == "position":
             self._target_pos = torch.zeros(self.num_envs, 3, device=self.device)
@@ -504,6 +540,12 @@ class TrackingEnv(DirectRLEnv):
             thrust_ref_n = self._min_thrust + thrust_normalized * (self._max_thrust - self._min_thrust)
             self._thrust_pwm = (thrust_ref_n / self._ctrl.thrust_cmd_scale).unsqueeze(-1)
 
+        elif mode == "body_rate":
+            self._rate_ref = self._actions[:, :3] * self.cfg.max_body_rate
+            thrust_normalized = (self._actions[:, 3] + 1.0) * 0.5  # [-1, 1] -> [0, 1], as Rate-Hovering
+            thrust_ref_n = self._min_thrust + thrust_normalized * (self._max_thrust - self._min_thrust)
+            self._thrust_pwm = (thrust_ref_n / self._ctrl.thrust_cmd_scale).unsqueeze(-1)
+
     def _apply_action(self):
         """The controller's thrust and moment, scaled by the episode's actuation effectiveness,
         plus the wind, for this physics step.
@@ -545,6 +587,14 @@ class TrackingEnv(DirectRLEnv):
                 target_yaw_rate=self._yaw_rate_ref,
                 thrust_cmd=self._thrust_pwm,
                 command_level="attitude",
+                body_rates_in_body_frame=True,
+            )
+        elif mode == "body_rate":
+            thrust, moment = self._ctrl(
+                root_state,
+                target_body_rates=self._rate_ref,
+                thrust_cmd=self._thrust_pwm,
+                command_level="body_rate",
                 body_rates_in_body_frame=True,
             )
 
@@ -745,10 +795,13 @@ class TrackingEnv(DirectRLEnv):
 
         self._ctrl.reset(env_ids)
 
-        # sim-to-real knobs: clear the command history (hover command, not zeros, in Att mode),
-        # draw this episode's latency, noise offset, wind and actuation scales, and flag the
+        # sim-to-real knobs: clear the command history (hover command, not zeros, in Att/Rate mode),
+        # draw this episode's motor tau, latency, noise offset, wind and actuation scales, and flag the
         # observation window for a refill
         n, dev = len(env_ids), self.device
+        tau_up = torch.empty(n, device=dev).uniform_(*self.cfg.motor_tau_range)
+        tau_down = torch.empty(n, device=dev).uniform_(*self.cfg.motor_tau_down_range) if self.cfg.motor_tau_down_range else None
+        self._ctrl.set_motor_tau(tau_up, env_ids, tau_down=tau_down)
         self.cmd_history[env_ids] = self._hover_cmd
         self.delay_steps[env_ids] = torch.randint(self.delay_min_steps, self.delay_max_steps + 1, (n,), device=dev)
         # drawn from N(0, 1), not set to 0, so the noise is at full strength from the first step
