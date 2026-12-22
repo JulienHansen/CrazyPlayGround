@@ -34,17 +34,15 @@ to the PID: `Pos`, `Vel`, `Att` or `Rate` (e.g. `Vel-Hovering`). List them with
 
 ## Versions and where code can run
 
-- **Isaac Lab 3.1.0** (Isaac Sim 6, Docker base image `nvcr.io/nvidia/isaac-lab:3.1.0`),
-  Python 3.12. Physics is pinned to PhysX (`physics=PhysxCfg()` in every env's
-  `SimulationCfg`), not Newton. Asset data are `ProxyArray`s: read them with `.torch`
-  (`root_pos_w.torch`); write with the `*_index` methods. Isaac Sim needs Linux and an
-  NVIDIA GPU, so training, playback and anything importing `isaaclab` run only on the
-  training machine or in Docker. On a Mac, only the pure-Python tools in `experiments/`
-  run, with their tests. Isaac Lab 2.3.2 lives on the `legacy/isaaclab-2.3` branch.
+- **Isaac Lab 2.3.2** (Docker base image `nvcr.io/nvidia/isaac-lab:2.3.2`),
+  Python 3.10/3.11. Isaac Sim needs Linux and an NVIDIA GPU, so training,
+  playback and anything importing `isaaclab` run only on the training machine or
+  in Docker. On a Mac, only the pure-Python tools in `experiments/` run, with
+  their tests.
 - **skrl >= 2.1.** Its API differs from skrl 1.x, which most examples online
   use. Check the installed source before writing skrl code.
-- **Quaternions are XYZW** (Isaac Lab 3) in `source/`; policies see a 9-value rotation
-  matrix, never a quaternion. `execution/` keeps cflib's WXYZ (`quat_wxyz`).
+- **Quaternions are WXYZ** (Isaac Lab 2.x). An upgrade to Isaac Lab 3 (XYZW,
+  Python 3.12) is planned; follow `docs/isaaclab-3-quaternion-migration.md`.
 - Install with `pip install -e "source/CrazyPlayGround[rl]"` for training,
   `[deploy]` for hardware, `[all]` for both.
 
@@ -52,11 +50,11 @@ to the PID: `Pos`, `Vel`, `Att` or `Rate` (e.g. `Vel-Hovering`). List them with
 
 ```bash
 python scripts/list_envs.py
-python scripts/skrl/train.py --task=Vel-Hovering --num_envs=4096   # headless unless --viz kit
+python scripts/skrl/train.py --task=Vel-Hovering --num_envs=4096 --headless
 python scripts/skrl/play.py --task=Vel-Hovering --checkpoint logs/skrl/<dir>/<run>/checkpoints/best_agent.pt
-python scripts/skrl/play.py --task=Vel-Tracking --checkpoint <ckpt> --eval_csv out.csv [env.<field>=...]   # + out.parquet, every step
+python scripts/skrl/play.py --task=Vel-Tracking --headless --checkpoint <ckpt> --eval_csv out.csv [env.<field>=...]   # + out.parquet, every step
 python sim_eval/single_drone_exec/traj_tracking/plot_trajectory_eval.py out.parquet   # their figures; see sim_eval/README.md
-# inside Docker, run Isaac Lab scripts with /opt/isaaclab-venv/bin/python
+# inside Docker, prefix Isaac Lab scripts with: /workspace/isaaclab/isaaclab.sh -p
 
 python experiments/parser.py experiments/config/sweep/hovering/test_01.json        # add --runs or --json
 python experiments/wandb_check.py experiments/config/sweep/hovering/test_01.json   # add --runs; needs `wandb login`
