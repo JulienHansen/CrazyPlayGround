@@ -19,6 +19,7 @@ from CrazyPlayGround.tasks.direct.hovering.hovering_env import (
 from CrazyPlayGround.tasks.direct.track.tracking_env import (
     AttTrackingEnvCfg,
     PosTrackingEnvCfg,
+    RateTrackingEnvCfg,
     TrackingEnv,
     TrackingEnvCfg,
     VelTrackingEnvCfg,
@@ -35,6 +36,7 @@ ENVS = [
     ("Pos-Tracking", PosTrackingEnvCfg, TrackingEnv, 3, 22),
     ("Vel-Tracking", VelTrackingEnvCfg, TrackingEnv, 3, 22),
     ("Att-Tracking", AttTrackingEnvCfg, TrackingEnv, 4, 22),
+    ("Rate-Tracking", RateTrackingEnvCfg, TrackingEnv, 4, 22),
 ]
 
 
