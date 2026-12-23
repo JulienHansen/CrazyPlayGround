@@ -58,11 +58,14 @@ TRACKING = dict(
     traj_phase_range=(0.0, 6.0),
     spawn_xy_offset=0.3,
     spawn_z_offset=0.2,
+    max_body_rate=3.0,
     min_thrust_scale=0.5,
     max_thrust_scale=None,
+    motor_tau_range=(0.025, 0.05),
+    motor_tau_down_range=(0.08, 0.12),
 )
 HOVERING_MODES = ("position", "velocity", "attitude", "body_rate")
-TRACKING_MODES = ("position", "velocity", "attitude")
+TRACKING_MODES = ("position", "velocity", "attitude", "body_rate")
 
 
 def hovering(**knobs):
@@ -157,6 +160,13 @@ def test_hovering_rules_raise(knobs):
         {"control_mode": "attitude", "min_thrust_scale": 0.0},
         {"control_mode": "attitude", "max_thrust_scale": 0.9},
         {"control_mode": "attitude", "min_thrust_scale": 1.0, "max_thrust_scale": 1.0},  # min < max
+        {"control_mode": "body_rate", "max_body_rate": 0.0},
+        {"control_mode": "body_rate", "min_thrust_scale": 1.2},
+        {"control_mode": "body_rate", "max_thrust_scale": 0.9},
+        {"motor_tau_range": (0.09, 0.05)},
+        {"motor_tau_range": (-0.01, 0.05)},
+        {"motor_tau_down_range": (0.12, 0.05)},
+        {"motor_tau_down_range": (-0.01, 0.05)},
     ],
     ids=str,
 )
@@ -180,6 +190,7 @@ def test_tracking_rules_raise(knobs):
         (env_core.check_tracking, tracking, {"noise_std": 0.0, "wind_force_range": (0.02, 0.02)}),
         (env_core.check_tracking, tracking, {"spawn_xy_offset": 0.0, "spawn_z_offset": 0.0}),
         (env_core.check_tracking, tracking, {"control_mode": "attitude", "max_thrust_scale": 1.2}),
+        (env_core.check_tracking, tracking, {"motor_tau_down_range": None}),
     ],
     ids=lambda v: v if isinstance(v, dict) else getattr(v, "__name__", ""),
 )

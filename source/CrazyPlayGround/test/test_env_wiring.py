@@ -145,13 +145,13 @@ def test_randomisation(cfg_cls):
         env._apply_action()
         composer = env._robot.instantaneous_wrench_composer
         b = env._body_id[0]
-        wind_b = quat_apply_inverse(env._robot.data.body_link_quat_w[:, b], env.wind_force_world)
+        wind_b = quat_apply_inverse(env._robot.data.body_link_quat_w.torch[:, b], env.wind_force_world)
         assert not torch.allclose(wind_b, env.wind_force_world)  # tilted drones: the frame matters
         torch.testing.assert_close(
-            composer.composed_force_as_torch[:, b], wind_b + (env.thrust_scale[:, None] - 1) * env._thrust[:, 0]
+            composer.out_force_b.torch[:, b], wind_b + (env.thrust_scale[:, None] - 1) * env._thrust[:, 0]
         )
         torch.testing.assert_close(
-            composer.composed_torque_as_torch[:, b], (env.torque_scale[:, None] - 1) * env._moment[:, 0]
+            composer.out_torque_b.torch[:, b], (env.torque_scale[:, None] - 1) * env._moment[:, 0]
         )
         composer.reset()  # undo the manual call
 
@@ -185,11 +185,11 @@ def test_reward_is_sum_of_terms(cfg_cls):
             torch.testing.assert_close(terms["action_rate"], rate * rate_w * dt)
             prev = a
             active = 0.0 if hovering and t <= d else 1.0
-            dist = torch.linalg.norm(target_w(env) - data.root_pos_w, dim=1)
+            dist = torch.linalg.norm(target_w(env) - data.root_pos_w.torch, dim=1)
             expected = {
                 "distance_to_goal": (1 - torch.tanh(dist / length)) * distance_weight(env),
-                "lin_vel": data.root_lin_vel_b.square().sum(1) * cfg.lin_vel_reward_scale,
-                "ang_vel": data.root_ang_vel_b.square().sum(1) * cfg.ang_vel_reward_scale,
+                "lin_vel": data.root_lin_vel_b.torch.square().sum(1) * cfg.lin_vel_reward_scale,
+                "ang_vel": data.root_ang_vel_b.torch.square().sum(1) * cfg.ang_vel_reward_scale,
             }
             for key, value in expected.items():
                 torch.testing.assert_close(terms[key], value * dt * active, msg=key)

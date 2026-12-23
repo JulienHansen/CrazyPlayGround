@@ -76,7 +76,7 @@ class _Caller:
 
 
 class FakeCf:
-    def __init__(self, steps, pos=POS, telemetry_steps=None, close_link_error=None):
+    def __init__(self, steps, pos=POS, telemetry_steps=None, close_link_error=None, quat_wxyz=(1.0, 0.0, 0.0, 0.0)):
         self.connected = self.disconnected = self.connection_failed = self.connection_lost = _Caller()
         self.commander = self.high_level_commander = self.param = self.platform = _Commands(self)
         self.log = types.SimpleNamespace(add_config=self._add_config)
@@ -84,6 +84,7 @@ class FakeCf:
         self.steps, self.pos, self.calls = steps, pos, 0
         self.telemetry_steps = steps if telemetry_steps is None else telemetry_steps
         self.close_link_error = close_link_error
+        self.quat_wxyz = quat_wxyz
 
     def _add_config(self, logconf):
         logconf.fake_cf = self
@@ -94,8 +95,8 @@ class FakeCf:
         return {
             "posvel": {"stateEstimate.x": x, "stateEstimate.y": y, "stateEstimate.z": z,
                        "stateEstimate.vx": VEL[0], "stateEstimate.vy": VEL[1], "stateEstimate.vz": VEL[2]},
-            "quat": {"stateEstimate.qw": 1.0, "stateEstimate.qx": 0.0,
-                     "stateEstimate.qy": 0.0, "stateEstimate.qz": 0.0},
+            "quat": dict(zip(("stateEstimate.qw", "stateEstimate.qx", "stateEstimate.qy", "stateEstimate.qz"),
+                             self.quat_wxyz)),
             "quality": {"kalman.varPX": 1e-3, "kalman.varPY": 1e-3, "kalman.varPZ": 1e-3, "pm.vbat": VBAT},
             "motor": {f"motor.m{i + 1}": v for i, v in enumerate(MOTOR)},
             "gyro": {"gyro.x": GYRO_DEG[0], "gyro.y": GYRO_DEG[1], "gyro.z": GYRO_DEG[2]},
@@ -274,9 +275,12 @@ def test_exec_pos_commands_current_position_plus_displacement(tmp_path, monkeypa
 
 
 def test_exec_rate_uses_gyro_and_enables_rate_mode(tmp_path, monkeypatch):
-    _, cf, _, rows = fly(load_script("exec_rate", monkeypatch), tmp_path, steps=5)
+    roll = math.radians(30)  # about x: a transposed matrix or a w/x swap changes the obs
+    q = (math.cos(roll / 2), math.sin(roll / 2), 0.0, 0.0)
+    _, cf, _, rows = fly(load_script("exec_rate", monkeypatch), tmp_path, steps=5, quat_wxyz=q)
     assert [rows[f"ang_vel_{c}"][0] for c in "xyz"] == pytest.approx([math.radians(g) for g in GYRO_DEG])
-    assert [rows[f"rotmat_{i}"][0] for i in range(9)] == pytest.approx([1, 0, 0, 0, 1, 0, 0, 0, 1])
+    c, s = math.cos(roll), math.sin(roll)
+    assert [rows[f"rotmat_{i}"][0] for i in range(9)] == pytest.approx([1, 0, 0, 0, c, -s, 0, s, c])
     assert ("flightmode.stabModeRoll", "0") in cf.calls_to("set_value")
     # Armed, then HLC takeoff, then the policy's first rate setpoint: no thrust ramp in between
     methods = [m for m, _ in cf.sent]

@@ -22,18 +22,17 @@ from typing import Callable, Literal, Optional
 import gymnasium as gym
 import torch
 
-import isaaclab.sim as sim_utils
-from isaaclab.assets import Articulation, ArticulationCfg
 from isaaclab.envs import DirectRLEnv, DirectRLEnvCfg
 from isaaclab.envs.ui import BaseEnvWindow
-from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
-from isaaclab.terrains import TerrainImporterCfg
+from isaaclab_isaacsim.physics import PhysxCfg
+from isaaclab_isaacsim.sim.spawners.materials import PhysxRigidBodyMaterialCfg
 from isaaclab.utils import configclass
-from isaaclab_assets import CRAZYFLIE_CFG  # isort: skip
+from isaaclab.utils.math import matrix_from_quat
 from CrazyPlayGround.controllers import CascadePIDController, load_config, resolve_max_thrust_scale
 
 from ..crazyflie_events import CrazyflieEventCfg
+from ..crazyflie_scene import CrazyflieSceneCfg
 
 _DEFAULT_DRONE_CONFIG = str(
     _pathlib.Path(__file__).resolve().parents[3] / "controllers" / "crazyflie.yaml"
@@ -58,7 +57,7 @@ class TeleoperationEnvCfg(DirectRLEnvCfg):
     decimation = 5
 
     action_space = 7
-    observation_space = 13
+    observation_space = 18
     state_space = 0
     debug_vis = True
 
@@ -79,9 +78,10 @@ class TeleoperationEnvCfg(DirectRLEnvCfg):
     events: CrazyflieEventCfg = CrazyflieEventCfg()
 
     sim: SimulationCfg = SimulationCfg(
+        physics=PhysxCfg(),  # pinned: the 2.3.2 engine, not Newton
         dt=1 / 500,
         render_interval=decimation,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
+        physics_material=PhysxRigidBodyMaterialCfg(
             friction_combine_mode="multiply",
             restitution_combine_mode="multiply",
             static_friction=1.0,
@@ -89,25 +89,7 @@ class TeleoperationEnvCfg(DirectRLEnvCfg):
             restitution=0.0,
         ),
     )
-    terrain = TerrainImporterCfg(
-        prim_path="/World/ground",
-        terrain_type="plane",
-        collision_group=-1,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
-            friction_combine_mode="multiply",
-            restitution_combine_mode="multiply",
-            static_friction=1.0,
-            dynamic_friction=1.0,
-            restitution=0.0,
-        ),
-        debug_vis=False,
-    )
-
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(
-        num_envs=1, env_spacing=2.5, replicate_physics=True, clone_in_fabric=True
-    )
-
-    robot: ArticulationCfg = CRAZYFLIE_CFG.replace(prim_path="/World/envs/env_.*/Robot")
+    scene: CrazyflieSceneCfg = CrazyflieSceneCfg(num_envs=1, env_spacing=2.5)
 
 class TeleoperationEnv(DirectRLEnv):
     """Unified teleoperation environment supporting position, velocity, and attitude control."""
@@ -188,25 +170,15 @@ class TeleoperationEnv(DirectRLEnv):
         if mode != self._control_mode:
             self._control_mode = mode
             self._ctrl.reset(torch.arange(self.num_envs, device=self.device))
-            self._target_pos = self._robot.data.root_pos_w.clone()
+            self._target_pos = self._robot.data.root_pos_w.torch.clone()
             self._ref_vel.zero_()
             self._att_ref.zero_()
             self._body_rate_ref.zero_()
             self._yaw_rate_ref.zero_()
 
     def _setup_scene(self):
-        self._robot = Articulation(self.cfg.robot)
-        self.scene.articulations["robot"] = self._robot
-
-        self.cfg.terrain.num_envs = self.scene.cfg.num_envs
-        self.cfg.terrain.env_spacing = self.scene.cfg.env_spacing
-        self._terrain = self.cfg.terrain.class_type(self.cfg.terrain)
-        self.scene.clone_environments(copy_from_source=False)
-        if self.device == "cpu":
-            self.scene.filter_collisions(global_prim_paths=[self.cfg.terrain.prim_path])
-
-        light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
-        light_cfg.func("/World/Light", light_cfg)
+        self._robot = self.scene["robot"]
+        self._terrain = self.scene.terrain
 
     def _pre_physics_step(self, actions: torch.Tensor):
         """Process actions based on current control mode.
@@ -222,7 +194,7 @@ class TeleoperationEnv(DirectRLEnv):
 
         if self._control_mode == "position":
             pos_delta = self._actions[:, :3] * self.cfg.max_position_delta
-            self._target_pos = self._robot.data.root_pos_w + pos_delta
+            self._target_pos = self._robot.data.root_pos_w.torch + pos_delta
             self._target_pos[:, 2] = torch.clamp(
                 self._target_pos[:, 2], self.cfg.min_altitude, self.cfg.max_altitude
             )
@@ -248,10 +220,10 @@ class TeleoperationEnv(DirectRLEnv):
         """Apply control commands through the cascade PID controller."""
         root_state = torch.cat(
             [
-                self._robot.data.root_pos_w,
-                self._robot.data.root_quat_w,
-                self._robot.data.root_lin_vel_w,
-                self._robot.data.root_ang_vel_b,
+                self._robot.data.root_pos_w.torch,
+                self._robot.data.root_quat_w.torch,
+                self._robot.data.root_lin_vel_w.torch,
+                self._robot.data.root_ang_vel_b.torch,
             ],
             dim=-1,
         )
@@ -291,16 +263,18 @@ class TeleoperationEnv(DirectRLEnv):
 
         self._thrust[:, 0, 2] = thrust.squeeze(-1)
         self._moment[:, 0, :] = moment
-        self._robot.set_external_force_and_torque(self._thrust, self._moment, body_ids=self._body_id)
+        self._robot.permanent_wrench_composer.set_forces_and_torques_index(
+            self._thrust, self._moment, body_ids=self._body_id
+        )
 
     def _get_observations(self) -> dict:
-        """Return full state observation: pos(3), quat(4), lin_vel(3), ang_vel(3)."""
+        """Return full state observation: pos(3), rot_mat(9, row-major), lin_vel(3), ang_vel(3)."""
         obs = torch.cat(
             [
-                self._robot.data.root_pos_w,
-                self._robot.data.root_quat_w,
-                self._robot.data.root_lin_vel_w,
-                self._robot.data.root_ang_vel_b,
+                self._robot.data.root_pos_w.torch,
+                matrix_from_quat(self._robot.data.root_quat_w.torch).reshape(self.num_envs, 9),
+                self._robot.data.root_lin_vel_w.torch,
+                self._robot.data.root_ang_vel_b.torch,
             ],
             dim=-1,
         )
@@ -317,21 +291,22 @@ class TeleoperationEnv(DirectRLEnv):
 
     def _reset_idx(self, env_ids: torch.Tensor | None):
         if env_ids is None or len(env_ids) == self.num_envs:
-            env_ids = self._robot._ALL_INDICES
+            env_ids = torch.arange(self.num_envs, device=self.device)
 
         self._robot.reset(env_ids)
         super()._reset_idx(env_ids)
 
         self._actions[env_ids] = 0.0
 
-        joint_pos = self._robot.data.default_joint_pos[env_ids]
-        joint_vel = self._robot.data.default_joint_vel[env_ids]
-        default_root_state = self._robot.data.default_root_state[env_ids]
+        joint_pos = self._robot.data.default_joint_pos.torch[env_ids]
+        joint_vel = self._robot.data.default_joint_vel.torch[env_ids]
+        default_root_state = torch.cat([self._robot.data.default_root_pose.torch, self._robot.data.default_root_vel.torch], dim=-1)[env_ids]
         default_root_state[:, :3] += self._terrain.env_origins[env_ids]
         default_root_state[:, 2] = 1.0
-        self._robot.write_root_pose_to_sim(default_root_state[:, :7], env_ids)
-        self._robot.write_root_velocity_to_sim(default_root_state[:, 7:], env_ids)
-        self._robot.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
+        self._robot.write_root_pose_to_sim_index(root_pose=default_root_state[:, :7], env_ids=env_ids)
+        self._robot.write_root_velocity_to_sim_index(root_velocity=default_root_state[:, 7:], env_ids=env_ids)
+        self._robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
+        self._robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
 
         self._target_pos[env_ids] = default_root_state[:, :3]
         self._ctrl.reset(env_ids)

@@ -413,7 +413,7 @@ class CascadePIDController:
 
         Args:
             root_state:  ``[N, 13]`` = ``[pos(3), quat(4), lin_vel(3), ang_vel(3)]``.
-                         Quaternion as ``[w, x, y, z]``.
+                         Quaternion as ``[x, y, z, w]``.
             command_level: One of ``"position"``, ``"velocity"``,
                            ``"attitude"``, ``"body_rate"``.
             body_rates_in_body_frame: If True, ``ang_vel`` is already in the

@@ -1,4 +1,5 @@
-"""Contract of every registered env: gym ID, spaces, plain reset/step, and the setpoint each mode sends.
+"""Contract of every registered env: gym ID, spaces, plain reset/step, the setpoint each mode sends, and
+the orientation the observation and the controller read.
 
 Defaults reproduce the plain task: the observation is the clean frame, the controller gets the
 command of this very step, and nothing is added to the controller's wrench.
@@ -11,14 +12,19 @@ from isaaclab.app import AppLauncher
 
 simulation_app = AppLauncher(headless=True).app
 
+import math  # noqa: E402
+
 import gymnasium as gym  # noqa: E402
 import pytest  # noqa: E402
 import torch  # noqa: E402
+from isaaclab.utils.math import quat_from_euler_xyz  # noqa: E402
 
 from sim_helpers import ENVS, HoveringEnv, TrackingEnv, frame, make_env, rand_cmd, start  # noqa: E402
 
-IDS = [e[0] for e in ENVS]
+from CrazyPlayGround.controllers.utils.math_utils import euler_xyz_from_quat  # noqa: E402
 
+IDS = [e[0] for e in ENVS]
+ROT_ENVS = [e for e in ENVS if e[4] > 6]  # frames with rot_mat(9): Att/Rate-Hovering, every Tracking mode
 
 @pytest.mark.parametrize("gym_id, cfg_cls, env_cls, action_dim, frame_dim", ENVS, ids=IDS)
 def test_gym_id_points_at_cfg(gym_id, cfg_cls, env_cls, action_dim, frame_dim):
@@ -49,8 +55,8 @@ def test_plain_reset_step(gym_id, cfg_cls, env_cls, action_dim, frame_dim):
             # the body gets exactly the controller output: no wind, no actuation scaling
             assert not env._robot.instantaneous_wrench_composer.active
             permanent = env._robot.permanent_wrench_composer
-            torch.testing.assert_close(permanent.composed_force_as_torch[:, b], env._thrust[:, 0])
-            torch.testing.assert_close(permanent.composed_torque_as_torch[:, b], env._moment[:, 0])
+            torch.testing.assert_close(permanent.out_force_b.torch[:, b], env._thrust[:, 0])
+            torch.testing.assert_close(permanent.out_torque_b.torch[:, b], env._moment[:, 0])
         if isinstance(env, TrackingEnv):
             assert "data_record" not in env.extras  # record_states is off by default
     finally:
@@ -64,7 +70,7 @@ def test_setpoint_per_mode(gym_id, cfg_cls, env_cls, action_dim, frame_dim):
     try:
         start(env)
         cfg = env.cfg
-        pos_before = env._robot.data.root_pos_w.clone()
+        pos_before = env._robot.data.root_pos_w.torch.clone()
         a = rand_cmd(env, scale=1.5)  # partly out of range
         env._pre_physics_step(a)
         a = a.clamp(-1.0, 1.0)
@@ -80,9 +86,45 @@ def test_setpoint_per_mode(gym_id, cfg_cls, env_cls, action_dim, frame_dim):
         else:
             torch.testing.assert_close(env._rate_ref, a[:, :3] * cfg.max_body_rate)
         if action_dim == 4:
-            # Hovering maps [-1, 1] onto [T_min, T_max]; Tracking maps [0, 1] and clamps a < 0 to T_min
-            thrust_norm = (a[:, 3] + 1.0) / 2.0 if isinstance(env, HoveringEnv) else a[:, 3].clamp(0.0, 1.0)
+            # Hovering and Rate-Tracking map [-1, 1] onto [T_min, T_max]; Pos/Vel/Att-Tracking map [0, 1], a < 0 -> T_min
+            sym = isinstance(env, HoveringEnv) or mode == "body_rate"
+            thrust_norm = (a[:, 3] + 1.0) / 2.0 if sym else a[:, 3].clamp(0.0, 1.0)
             thrust = env._min_thrust + thrust_norm * (env._max_thrust - env._min_thrust)
             torch.testing.assert_close(env._thrust_pwm[:, 0] * env._ctrl.thrust_cmd_scale, thrust)
+    finally:
+        env.close()
+
+
+def rot_xyz(roll: float, pitch: float, yaw: float) -> torch.Tensor:
+    """(3, 3) body-to-world rotation of XYZ Euler angles, rad: Rz(yaw) Ry(pitch) Rx(roll), built without
+    any quaternion."""
+    cr, sr, cp, sp, cy, sy = (f(a) for a in (roll, pitch, yaw) for f in (math.cos, math.sin))
+    rx = torch.tensor([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
+    ry = torch.tensor([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
+    rz = torch.tensor([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+    return rz @ ry @ rx
+
+
+@pytest.mark.parametrize("gym_id, cfg_cls, env_cls, action_dim, frame_dim", ROT_ENVS, ids=[e[0] for e in ROT_ENVS])
+def test_orientation_slot_absolute(gym_id, cfg_cls, env_cls, action_dim, frame_dim):
+    """A written asymmetric attitude reaches the observation as its row-major rotation matrix, gravity
+    as its third row, and the controller as the same Euler angles. frame() reads the same quaternion
+    as the env, so only this test sees a quaternion-order mix-up."""
+    roll, pitch, yaw = 0.3, -0.2, 0.7
+    env = make_env(cfg_cls)
+    try:
+        start(env)
+        n, dev = env.num_envs, env.device
+        angles = [torch.full((n,), a, device=dev) for a in (roll, pitch, yaw)]
+        pose = torch.cat([env._robot.data.root_pos_w.torch, quat_from_euler_xyz(*angles)], dim=-1)
+        env._robot.write_root_pose_to_sim_index(root_pose=pose)
+        expected = rot_xyz(roll, pitch, yaw).to(dev)
+
+        lo = 3 * env.cfg.future_traj_steps + 6 if isinstance(env, TrackingEnv) else 6
+        slot = env._get_observations()["policy"][:, lo:lo + 9]
+        torch.testing.assert_close(slot, expected.reshape(1, 9).expand(n, 9), atol=1e-5, rtol=0)
+        torch.testing.assert_close(env._robot.data.projected_gravity_b.torch, -expected[2].expand(n, 3), atol=1e-5, rtol=0)
+        att = torch.stack(euler_xyz_from_quat(env._robot.data.root_quat_w.torch), dim=-1)  # as CascadePID reads it
+        torch.testing.assert_close(att, torch.stack(angles, dim=-1), atol=1e-5, rtol=0)
     finally:
         env.close()

@@ -19,7 +19,7 @@ from cflib.crazyflie.log import LogConfig
 # Make the `common` package importable; appended so it cannot shadow installed modules.
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.flight_recorder import CrazyflieStateBase
-from common.utils import (emergency_land, land_once, quat_apply, quat_inv, wait_until,
+from common.utils import (emergency_land, land_once, quat_apply, quat_inv, quat_to_rotmat_flat, wait_until,
                           add_run_args, positive_int, nonnegative_int, resolve_obs_hist,
                           takeoff_unless_landing, wait_while_flight_continues)
 
@@ -307,7 +307,7 @@ class CrazyflieController(CrazyflieStateBase):
         time.sleep(0.5)
 
         # ── Phase 1: position-controlled takeoff (high-level commander) ──────
-        # As traj_tracking/exec_vel.py. The onboard position PID lifts off on its own thrust
+        # As traj_tracking/exec_track.py. The onboard position PID lifts off on its own thrust
         # base, so takeoff does not depend on hover_thrust_pct (a thrust ramp up to hover thrust
         # cannot climb). The stabMode params above only affect low-level RPYT setpoints, so the
         # first send_setpoint_manual in Phase 2 takes over from the HLC in rate mode.
@@ -451,28 +451,6 @@ def retrieve_and_create_observation(
     rot_mat_flat = quat_to_rotmat_flat(current_quat)
     obs = torch.cat([linear_vel_b, desired_pos_b, rot_mat_flat, current_ang_vel], dim=-1)
     return obs
-
-
-def quat_to_rotmat_flat(quat: torch.Tensor) -> torch.Tensor:
-    """Row-major flattened body→world rotation matrix.
-
-    Matches isaaclab.utils.math.matrix_from_quat(quat).reshape(-1, 9) so the
-    deployed observation lines up with the one produced in sim.
-    quat is (qw, qx, qy, qz).
-    """
-    qw, qx, qy, qz = quat[0], quat[1], quat[2], quat[3]
-    two_s = 2.0 / (qw * qw + qx * qx + qy * qy + qz * qz)
-    return torch.stack([
-        1 - two_s * (qy * qy + qz * qz),
-        two_s * (qx * qy - qz * qw),
-        two_s * (qx * qz + qy * qw),
-        two_s * (qx * qy + qz * qw),
-        1 - two_s * (qx * qx + qz * qz),
-        two_s * (qy * qz - qx * qw),
-        two_s * (qx * qz - qy * qw),
-        two_s * (qy * qz + qx * qw),
-        1 - two_s * (qx * qx + qy * qy),
-    ])
 
 
 def load_agent(checkpoint_path: Optional[str], device: torch.device, obs_space: int = BASE_OBS_DIM) -> PPO:

@@ -136,14 +136,26 @@ def check_tracking(cfg):
             f"traj_phase_range must satisfy min <= max, got {cfg.traj_phase_range}",
         ),
     ]
-    if getattr(cfg, "control_mode", None) == "attitude":
-        # the hover command (history reset value) must be a reachable thrust in [0, 1];
+    tau_lo, tau_hi = cfg.motor_tau_range
+    tau_down_lo, tau_down_hi = cfg.motor_tau_down_range or (0.0, 0.0)
+    checks += [
+        (0.0 <= tau_lo <= tau_hi, f"motor_tau_range must satisfy 0 <= min <= max, got {cfg.motor_tau_range}"),
+        (
+            0.0 <= tau_down_lo <= tau_down_hi,
+            f"motor_tau_down_range must be None or satisfy 0 <= min <= max, got {cfg.motor_tau_down_range}",
+        ),
+    ]
+    mode = getattr(cfg, "control_mode", None)
+    if mode in ("attitude", "body_rate"):
+        # the hover command (history reset value) must be a reachable thrust;
         # max None is derived from the yaml cap (> 1) and checked against it in the env
         lo, hi = cfg.min_thrust_scale, cfg.max_thrust_scale
         checks.append((
             0.0 < lo <= 1.0 and (hi is None or (1.0 <= hi and lo < hi)),
             f"min/max_thrust_scale must satisfy 0 < min <= 1 <= max and min < max, got {lo} / {hi}",
         ))
+    if mode == "body_rate":
+        checks.append((cfg.max_body_rate > 0.0, f"max_body_rate must be > 0, got {cfg.max_body_rate}"))
     _raise_first(checks)
     _warn_noise_knobs(cfg)
 
@@ -270,7 +282,7 @@ def actuation_extra(
 
 
 def thrust_from_action_sym(action: torch.Tensor, t_min: float, t_max: float) -> torch.Tensor:
-    """Hovering: action in [-1, 1] -> thrust in [t_min, t_max], N (a = -1 is t_min)."""
+    """Hovering and Rate-Tracking: action in [-1, 1] -> thrust in [t_min, t_max], N (a = -1 is t_min)."""
     thrust_norm = (action + 1.0) * 0.5
     return t_min + thrust_norm * (t_max - t_min)
 
