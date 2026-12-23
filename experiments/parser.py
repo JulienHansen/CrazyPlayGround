@@ -51,7 +51,7 @@ import sys
 from typing import Callable, NoReturn
 
 DEFAULT_ENTITY = "crazyplayground"
-TRAINERS = ("skrl",)
+TRAINERS = ("skrl", "orcax")
 TOP_LEVEL_KEYS = ("version", "wandb", "defaults", "experiments")
 WANDB_KEYS = ("project", "entity")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")

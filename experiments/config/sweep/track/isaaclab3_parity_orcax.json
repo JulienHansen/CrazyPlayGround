@@ -1,0 +1,71 @@
+{
+  "version": 310,
+  "wandb": {
+    "project": "isaaclab3-parity"
+  },
+  "defaults": {
+    "trainer": "orcax",
+    "env_name": "Rate-Tracking",
+    "algo": "PPO",
+    "num_envs": 8192,
+    "total_timesteps": 500e6,
+    "rollout_length": 64,
+    "lr": 0.0001,
+    "lambda_coef": 0.99,
+    "entropy_coef": 0.0001,
+    "env_kwargs": {
+      "obs_input_hist": 16,
+      "action_input_hist": 16,
+      "add_noise": true,
+      "noise_std": 0.03,
+      "noise_corr": 0.9,
+      "noise_bias_std": 0.015,
+      "wind_force_range": [
+        0.0,
+        0.05
+      ],
+      "thrust_scale_range": [
+        1.0,
+        1.0
+      ],
+      "torque_scale_range": [
+        1.0,
+        1.0
+      ],
+      "action_latency_steps": 2,
+      "action_latency_max_steps": 6,
+      "distance_reward_shape": "multiexp",
+      "distance_reward_length": 0.8,
+      "distance_reward_scales": [
+        1.0,
+        0.25,
+        0.0625
+      ],
+      "lin_vel_reward_scale": 0.0,
+      "ang_vel_reward_scale": -0.01,
+      "trajectory_type": "lemniscate",
+      "randomize_trajectory": true,
+      "traj_speed_range": [
+        0.5,
+        1.0
+      ],
+      "traj_scale_range": [
+        1.0,
+        2.0
+      ],
+      "action_rate_reward_scale": -0.025
+    },
+    "seed": [
+      42,
+      123,
+      7,
+      29,
+      11
+    ]
+  },
+  "experiments": [
+    {
+      "name": "3x-orcax"
+    }
+  ]
+}
