@@ -1,0 +1,58 @@
+# Orcax PPO for the Tracking tasks, mapped from skrl_ppo_cfg.yaml (scripts/orcax/train.py).
+# agent: fields of orcax PPO_CFG; models: PPO.from_env network arguments; trainer: orcax TrainerCfg.
+# Not reproduced from skrl: one shared actor-critic trunk (Orcax: separate networks), the value
+# preprocessor (Orcax has no value normalisation), time_limit_bootstrap: False (Orcax always
+# bootstraps time-outs). rewards_shaper_scale is applied by train.py with a reward wrapper.
+seed: 42
+
+models:
+  net_arch: [256, 128, 64]
+  activation: elu
+  init: torch_dense       # skrl's torch.nn.Linear default initialisation
+  log_std_init: 0.0       # skrl initial_log_std
+
+agent:
+  rollout_steps: 32               # skrl rollouts
+  learning_epochs: 8
+  mini_batches: 8
+  minibatch_shuffle: per_epoch     # skrl draws new minibatches every epoch
+  discount_factor: 0.99
+  lambda_coefficient: 0.95         # skrl lambda
+  learning_rate: 3.0e-04
+  desired_kl: 0.008                # skrl KLAdaptiveLR kl_threshold
+  kl_learning_rate_estimator: sample   # skrl: mean((ratio - 1) - log ratio)
+  kl_learning_rate_critic: shared      # skrl: one optimiser for policy and value
+  obs_normalization: true          # skrl state_preprocessor RunningStandardScaler
+  normalization_clip: 5.0          # RunningStandardScaler clip_threshold
+  reward_normalization: false      # Orcax default; skrl has no reward normaliser
+  normalization_epsilon: 1.0e-08
+  normalization_epsilon_placement: std
+  normalization_timing: update     # skrl normalises the stored raw states in the update
+  norm_adv: true
+  adv_norm_scope: rollout          # skrl normalises advantages once over the rollout
+  grad_norm_clip: 1.0
+  grad_norm_clip_mode: global
+  ratio_clip: 0.2
+  value_clip: 0.2
+  clip_predicted_values: true
+  entropy_loss_scale: 0.0
+  value_loss_scale: 2.0
+  kl_threshold: 0.0
+  experiment:
+    directory: "track"
+    experiment_name: ""
+    write_interval: 0               # 0: train.py logs 100 times per run, as skrl's "auto"
+    checkpoint_interval: 0          # 0: train.py sets it to a tenth of the run, as skrl's "auto"
+    tensorboard: true
+    wandb: true
+    wandb_kwargs:
+      project: "track"
+      entity: "crazyplayground"
+
+trainer:
+  timesteps: 300000                 # per env, as skrl; train.py multiplies by num_envs for Orcax
+  rollout_mode: device
+  info_log_key: log
+  info_log_prefix: ""               # Isaac Lab's extras["log"] keys as skrl logs them: Metrics/..., Episode_Reward/...
+
+rewards_shaper_scale: 0.1           # skrl rewards_shaper_scale, applied by train.py
