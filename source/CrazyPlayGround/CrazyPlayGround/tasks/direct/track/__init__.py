@@ -19,6 +19,7 @@ gym.register(
         "env_cfg_entry_point": f"{__name__}.tracking_env:PosTrackingEnvCfg",
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
         "skrl_cfg_entry_point": f"{agents.__name__}:skrl_ppo_cfg.yaml",
+        "orcax_cfg_entry_point": f"{agents.__name__}:orcax_ppo_cfg.yaml",
     },
 )
 
@@ -30,6 +31,7 @@ gym.register(
         "env_cfg_entry_point": f"{__name__}.tracking_env:VelTrackingEnvCfg",
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
         "skrl_cfg_entry_point": f"{agents.__name__}:skrl_ppo_cfg.yaml",
+        "orcax_cfg_entry_point": f"{agents.__name__}:orcax_ppo_cfg.yaml",
     },
 )
 
@@ -41,6 +43,7 @@ gym.register(
         "env_cfg_entry_point": f"{__name__}.tracking_env:AttTrackingEnvCfg",
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
         "skrl_cfg_entry_point": f"{agents.__name__}:skrl_ppo_cfg.yaml",
+        "orcax_cfg_entry_point": f"{agents.__name__}:orcax_ppo_cfg.yaml",
     },
 )
 
@@ -52,5 +55,6 @@ gym.register(
         "env_cfg_entry_point": f"{__name__}.tracking_env:RateTrackingEnvCfg",
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
         "skrl_cfg_entry_point": f"{agents.__name__}:skrl_ppo_cfg.yaml",
+        "orcax_cfg_entry_point": f"{agents.__name__}:orcax_ppo_cfg.yaml",
     },
 )
