@@ -67,6 +67,6 @@ docker run --gpus all -it --rm -v $(pwd):/workspace/crazyplayground crazyplaygro
 Once inside the container, use the following command to verify and train (runs are headless unless `--viz kit` is passed):
 
 ```bash
-/opt/isaaclab-venv/bin/python scripts/list_envs.py
-/opt/isaaclab-venv/bin/python scripts/skrl/train.py --task=Vel-Hovering --num_envs=4096
+/opt/isaaclab-venv/bin/isaaclab -p scripts/list_envs.py
+/opt/isaaclab-venv/bin/isaaclab -p scripts/skrl/train.py --task=Vel-Hovering --num_envs=4096
 ```
