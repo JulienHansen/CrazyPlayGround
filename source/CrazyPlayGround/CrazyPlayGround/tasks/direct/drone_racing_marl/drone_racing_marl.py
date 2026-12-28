@@ -21,8 +21,8 @@ Track:
   The track is spawned ONCE under /World/Track/ and shared by every parallel env
   (env_spacing ≈ 0.001 m).
 
-Observation per agent (26-D):
-  quat_w        (4)  orientation [w, x, y, z] in world frame
+Observation per agent (31-D):
+  rot_mat       (9)  body-to-world rotation matrix, row-major
   lin_vel_b     (3)  body-frame linear velocity
   ang_vel_b     (3)  body-frame angular velocity
   curr_gate_b   (3)  current target gate position in body frame
@@ -31,8 +31,8 @@ Observation per agent (26-D):
   opp_vel_b     (3)  opponent velocity in body frame
   time_enc      (4)  episode progress (scalar repeated 4×)
 
-Global state for MAPPO critic (28-D):
-  [pos(3) + quat(4) + lin_vel_b(3) + ang_vel_b(3)] × 2 drones + gate_idx(2)
+Global state for MAPPO critic (38-D):
+  [pos(3) + rot_mat(9) + lin_vel_b(3) + ang_vel_b(3)] × 2 drones + gate_idx(2)
 
 Sparse competitive reward (from paper Eq. 2-6):
   r_pass    = 10.0 if gate passed AND leading; 5.0 if tied
@@ -55,19 +55,20 @@ from isaaclab.assets import Articulation
 from isaaclab.envs import DirectMARLEnv, DirectMARLEnvCfg
 from isaaclab.markers import VisualizationMarkers
 from isaaclab.markers.visualization_markers import VisualizationMarkersCfg
-from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
-from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
+from isaaclab_isaacsim.physics import PhysxCfg
+from isaaclab_isaacsim.sim.spawners.materials import PhysxRigidBodyMaterialCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.math import (
+    matrix_from_quat,
     quat_from_euler_xyz,
     quat_apply_inverse,
     subtract_frame_transforms,
 )
-from isaaclab_assets import CRAZYFLIE_CFG  # isort: skip
 from CrazyPlayGround.controllers import CascadePIDController, load_config, resolve_max_thrust_scale
 
 from ..crazyflie_events import CrazyflieEventCfg
+from ..crazyflie_scene import TwoCrazyfliesSceneCfg
 from ..drone_racing.track_generator import spawn_track
 
 _DEFAULT_DRONE_CONFIG = str(
@@ -117,9 +118,9 @@ _TRACK_CONFIG: dict = {
 _N = 2
 _AGENT_NAMES = ["blue", "red"]
 
-_OBS_DIM = 26
+_OBS_DIM = 31
 
-_STATE_DIM = 28
+_STATE_DIM = 38
 
 _CONTACT_DIST = 0.15
 
@@ -158,9 +159,10 @@ class DroneRacingMARLEnvCfg(DirectMARLEnvCfg):
     max_thrust_scale: float | None = None  # fraction of hover thrust; None = drone.max_thrust / (m·g), the firmware cap (1.5387)
 
     sim: SimulationCfg = SimulationCfg(
+        physics=PhysxCfg(),  # pinned: the 2.3.2 engine, not Newton
         dt=1.0 / 500.0,
         render_interval=decimation,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
+        physics_material=PhysxRigidBodyMaterialCfg(
             friction_combine_mode="multiply",
             restitution_combine_mode="multiply",
             static_friction=1.0,
@@ -169,9 +171,7 @@ class DroneRacingMARLEnvCfg(DirectMARLEnvCfg):
         ),
     )
 
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(
-        num_envs=4096, env_spacing=0.001, replicate_physics=True
-    )
+    scene: TwoCrazyfliesSceneCfg = TwoCrazyfliesSceneCfg(num_envs=4096, env_spacing=0.001)
 
     drone_config_path: str = _DEFAULT_DRONE_CONFIG
     # startup event: PhysX body mass = drone.mass of this yaml (see crazyflie_events.py)
@@ -268,26 +268,8 @@ class DroneRacingMARLEnv(DirectMARLEnv):
             self.set_debug_vis(True)
 
     def _setup_scene(self):
-        self._robots: list[Articulation] = []
-        for i in range(_N):
-            robot = Articulation(
-                CRAZYFLIE_CFG.replace(prim_path=f"/World/envs/env_.*/Robot_{i}")
-            )
-            self._robots.append(robot)
-
+        self._robots: list[Articulation] = [self.scene[f"robot_{i}"] for i in range(_N)]
         spawn_track(_TRACK_CONFIG)
-
-        spawn_ground_plane(prim_path="/World/ground", cfg=GroundPlaneCfg())
-
-        self.scene.clone_environments(copy_from_source=False)
-        if self.device == "cpu":
-            self.scene.filter_collisions(global_prim_paths=["/World/ground"])
-
-        for i, robot in enumerate(self._robots):
-            self.scene.articulations[f"robot_{i}"] = robot
-
-        light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
-        light_cfg.func("/World/Light", light_cfg)
 
     def _pre_physics_step(self, actions: dict[str, torch.Tensor]) -> None:
         for i, agent in enumerate(self.cfg.possible_agents):
@@ -312,10 +294,10 @@ class DroneRacingMARLEnv(DirectMARLEnv):
         for i, robot in enumerate(self._robots):
             root_state = torch.cat(
                 [
-                    robot.data.root_pos_w,
-                    robot.data.root_quat_w,
-                    robot.data.root_lin_vel_w,
-                    robot.data.root_ang_vel_b,
+                    robot.data.root_pos_w.torch,
+                    robot.data.root_quat_w.torch,
+                    robot.data.root_lin_vel_w.torch,
+                    robot.data.root_ang_vel_b.torch,
                 ],
                 dim=-1,
             )
@@ -339,7 +321,7 @@ class DroneRacingMARLEnv(DirectMARLEnv):
 
             self._thrust[i][:, 0, 2] = thrust.squeeze(-1)
             self._moment[i][:, 0, :] = moment
-            robot.set_external_force_and_torque(
+            robot.permanent_wrench_composer.set_forces_and_torques_index(
                 self._thrust[i], self._moment[i], body_ids=self._body_ids[i]
             )
 
@@ -354,7 +336,7 @@ class DroneRacingMARLEnv(DirectMARLEnv):
         lap_completed = torch.zeros(self.num_envs, _N, dtype=torch.bool, device=self.device)
 
         for i, robot in enumerate(self._robots):
-            pos_w = robot.data.root_pos_w  # [E, 3]
+            pos_w = robot.data.root_pos_w.torch  # [E, 3]
             gate_idx_i = self._gate_idx[:, i]  # [E]
 
             curr_gate_w = self._gate_center_pos[gate_idx_i]  # [E, 3]
@@ -395,11 +377,11 @@ class DroneRacingMARLEnv(DirectMARLEnv):
         return self._lap_count * _NUM_GATES + self._gate_idx
 
     def _get_observations(self) -> dict[str, torch.Tensor]:
-        positions = [r.data.root_pos_w for r in self._robots]       # list of [E, 3]
-        quats = [r.data.root_quat_w for r in self._robots]          # list of [E, 4]
-        lin_vels_b = [r.data.root_lin_vel_b for r in self._robots]  # list of [E, 3]
-        ang_vels_b = [r.data.root_ang_vel_b for r in self._robots]  # list of [E, 3]
-        lin_vels_w = [r.data.root_lin_vel_w for r in self._robots]  # list of [E, 3]
+        positions = [r.data.root_pos_w.torch for r in self._robots]       # list of [E, 3]
+        quats = [r.data.root_quat_w.torch for r in self._robots]          # list of [E, 4]
+        lin_vels_b = [r.data.root_lin_vel_b.torch for r in self._robots]  # list of [E, 3]
+        ang_vels_b = [r.data.root_ang_vel_b.torch for r in self._robots]  # list of [E, 3]
+        lin_vels_w = [r.data.root_lin_vel_w.torch for r in self._robots]  # list of [E, 3]
 
         t = (self.episode_length_buf / self.max_episode_length).unsqueeze(-1)  # [E, 1]
         time_enc = t.expand(-1, 4)  # [E, 4]
@@ -420,7 +402,7 @@ class DroneRacingMARLEnv(DirectMARLEnv):
 
             obs[agent] = torch.cat(
                 [
-                    quats[i],       # 4
+                    matrix_from_quat(quats[i]).reshape(-1, 9),  # 9
                     lin_vels_b[i],  # 3
                     ang_vels_b[i],  # 3
                     curr_gate_b,    # 3
@@ -430,23 +412,23 @@ class DroneRacingMARLEnv(DirectMARLEnv):
                     time_enc,       # 4
                 ],
                 dim=-1,
-            )  # total = 26
+            )  # total = 31
 
         return obs
 
     def _get_states(self) -> torch.Tensor:
-        """Global state for MAPPO centralised critic (28-D)."""
+        """Global state for MAPPO centralised critic (38-D)."""
         parts: list[torch.Tensor] = []
         for r in self._robots:
             parts.extend([
-                r.data.root_pos_w,       # 3
-                r.data.root_quat_w,      # 4
-                r.data.root_lin_vel_b,   # 3
-                r.data.root_ang_vel_b,   # 3
+                r.data.root_pos_w.torch,       # 3
+                matrix_from_quat(r.data.root_quat_w.torch).reshape(-1, 9),  # 9
+                r.data.root_lin_vel_b.torch,   # 3
+                r.data.root_ang_vel_b.torch,   # 3
             ])
         gate_idx_norm = self._gate_idx.float() / _NUM_GATES  # [E, 2]
         parts.append(gate_idx_norm)
-        return torch.cat(parts, dim=-1)  # [E, 28]
+        return torch.cat(parts, dim=-1)  # [E, 38]
 
     def _get_rewards(self) -> dict[str, torch.Tensor]:
         crossed, lap_completed = self._detect_gate_crossings()
@@ -457,7 +439,7 @@ class DroneRacingMARLEnv(DirectMARLEnv):
 
         for i, agent in enumerate(self.cfg.possible_agents):
             j = 1 - i  # opponent index
-            pos_w = self._robots[i].data.root_pos_w  # [E, 3]
+            pos_w = self._robots[i].data.root_pos_w.torch  # [E, 3]
 
             curr_gate_w = self._gate_center_pos[self._gate_idx[:, i]]  # [E, 3]
             diff = pos_w - curr_gate_w
@@ -466,13 +448,12 @@ class DroneRacingMARLEnv(DirectMARLEnv):
             self._prev_dist[:, i] = curr_dist.detach().clone()
             self._episode_sums["progress"] += r_progress.clamp(min=0.0)
 
-            lin_vel_w = self._robots[i].data.root_lin_vel_w  # [E, 3]
+            lin_vel_w = self._robots[i].data.root_lin_vel_w.torch  # [E, 3]
             to_gate = -diff / (curr_dist.unsqueeze(-1) + 1e-6)  # unit vec toward gate
             speed_toward = torch.sum(lin_vel_w * to_gate, dim=-1).clamp(min=0.0)
             r_speed = self.cfg.speed_bonus_scale * speed_toward
 
-            quat = self._robots[i].data.root_quat_w
-            up_z = 1.0 - 2.0 * (quat[:, 1].pow(2) + quat[:, 2].pow(2))
+            up_z = -self._robots[i].data.projected_gravity_b.torch[:, 2]  # world z of the body z axis
             r_up = self.cfg.uprightness_scale * ((up_z + 1.0) / 2.0).pow(2)
 
             r_effort = -self.cfg.effort_weight * self._actions[agent].pow(2).mean(dim=-1)
@@ -504,13 +485,13 @@ class DroneRacingMARLEnv(DirectMARLEnv):
                 r_lap[mask] = lap_r
                 self._episode_sums[f"laps_{agent}"][mask] += 1.0
 
-            ang_vel = self._robots[i].data.root_ang_vel_b  # [E, 3]
+            ang_vel = self._robots[i].data.root_ang_vel_b.torch  # [E, 3]
             r_cmd = (
                 self.cfg.cmd_roll_pitch_weight * (ang_vel[:, 0].pow(2) + ang_vel[:, 1].pow(2))
                 + self.cfg.cmd_yaw_weight * ang_vel[:, 2].pow(2)
             )
 
-            inter_dist = (pos_w - self._robots[j].data.root_pos_w).norm(dim=-1)
+            inter_dist = (pos_w - self._robots[j].data.root_pos_w.torch).norm(dim=-1)
             r_contact = torch.where(
                 inter_dist < _CONTACT_DIST,
                 torch.full_like(inter_dist, self.cfg.contact_penalty),
@@ -538,7 +519,7 @@ class DroneRacingMARLEnv(DirectMARLEnv):
     def _get_dones(self) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         terminated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         for robot in self._robots:
-            pos_w = robot.data.root_pos_w
+            pos_w = robot.data.root_pos_w.torch
             terminated = terminated | (
                 (pos_w[:, 2] < 0.3)
                 | (pos_w[:, 2] > 10.0)
@@ -555,7 +536,7 @@ class DroneRacingMARLEnv(DirectMARLEnv):
 
     def _reset_idx(self, env_ids: Sequence[int] | None):
         if env_ids is None or len(env_ids) == self.num_envs:
-            env_ids = self._robots[0]._ALL_INDICES
+            env_ids = torch.arange(self.num_envs, device=self.device)
 
         extras = self.extras.setdefault("log", {})
         for key, buf in self._episode_sums.items():
@@ -593,17 +574,18 @@ class DroneRacingMARLEnv(DirectMARLEnv):
             yaw = gate_yaws + torch.empty(M, device=self.device).uniform_(-0.1, 0.1) * math.pi
             init_quat = quat_from_euler_xyz(roll, pitch, yaw)
 
-            default_root = robot.data.default_root_state[env_ids].clone()
+            default_root = torch.cat([robot.data.default_root_pose.torch, robot.data.default_root_vel.torch], dim=-1)[env_ids].clone()
             default_root[:, :3] = spawn_pos_w
             default_root[:, 3:7] = init_quat
             default_root[:, 7:] = 0.0
 
-            robot.write_root_pose_to_sim(default_root[:, :7], env_ids)
-            robot.write_root_velocity_to_sim(default_root[:, 7:], env_ids)
+            robot.write_root_pose_to_sim_index(root_pose=default_root[:, :7], env_ids=env_ids)
+            robot.write_root_velocity_to_sim_index(root_velocity=default_root[:, 7:], env_ids=env_ids)
 
-            joint_pos = robot.data.default_joint_pos[env_ids]
-            joint_vel = robot.data.default_joint_vel[env_ids]
-            robot.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
+            joint_pos = robot.data.default_joint_pos.torch[env_ids]
+            joint_vel = robot.data.default_joint_vel.torch[env_ids]
+            robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
+            robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
 
             self._ctrls[i].reset(env_ids)
 
@@ -611,7 +593,7 @@ class DroneRacingMARLEnv(DirectMARLEnv):
         self._lap_count[env_ids, :] = 0
 
         for i, robot in enumerate(self._robots):
-            pos_w = robot.data.root_pos_w[env_ids]
+            pos_w = robot.data.root_pos_w.torch[env_ids]
             g_pos = self._gate_center_pos[self._gate_idx[env_ids, i]]
             g_norm = self._gate_world_normal[self._gate_idx[env_ids, i]]
             diff = pos_w - g_pos
@@ -637,13 +619,12 @@ class DroneRacingMARLEnv(DirectMARLEnv):
     def _init_camera(self):
         """Aim the viewport camera at the track from a high angle."""
         import numpy as np
-        from isaacsim.core.utils.viewports import set_camera_view
 
         gate_positions = torch.tensor(_GATE_WORLD_POS, dtype=torch.float32)
         center = gate_positions.mean(0).numpy()
         look_at = center.copy()
         eye = look_at + np.array([0.0, -14.0, 10.0], dtype=np.float32)
-        set_camera_view(eye=eye, target=look_at)
+        self.sim.set_camera_view(eye=eye.tolist(), target=look_at.tolist())
 
     def _set_debug_vis_impl(self, debug_vis: bool):
         if debug_vis:
@@ -687,10 +668,10 @@ class DroneRacingMARLEnv(DirectMARLEnv):
     def _debug_vis_callback(self, event):
         """Update team marker positions (floating 0.15 m above each drone)."""
         if hasattr(self, "_blue_marker"):
-            blue_pos = self._robots[0].data.root_pos_w.clone()
+            blue_pos = self._robots[0].data.root_pos_w.torch.clone()
             blue_pos[:, 2] += 0.15
             self._blue_marker.visualize(blue_pos)
 
-            red_pos = self._robots[1].data.root_pos_w.clone()
+            red_pos = self._robots[1].data.root_pos_w.torch.clone()
             red_pos[:, 2] += 0.15
             self._red_marker.visualize(red_pos)

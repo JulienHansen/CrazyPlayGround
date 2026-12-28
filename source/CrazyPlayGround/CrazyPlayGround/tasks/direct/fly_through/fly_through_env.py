@@ -12,8 +12,8 @@ Two control modes are available via sub-configs:
 The drone spawns behind a gate (x < 0 in env-local frame), must fly through
 the gate opening (at x=0, Y-randomised), then reach a target on the far side.
 
-Observation (20-D with time encoding):
-  quat_w          (4)  — orientation [w, x, y, z] in world frame
+Observation (25-D with time encoding):
+  rot_mat         (9)  — body-to-world rotation matrix, row-major
   lin_vel_b       (3)  — body-frame linear velocity
   ang_vel_b       (3)  — body-frame angular velocity
   target_rpos_b   (3)  — target position relative to drone (body frame)
@@ -45,18 +45,16 @@ from collections.abc import Sequence
 
 import torch
 
-import isaaclab.sim as sim_utils
-from isaaclab.assets import Articulation
 from isaaclab.envs import DirectRLEnv, DirectRLEnvCfg
-from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
-from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
+from isaaclab_isaacsim.physics import PhysxCfg
+from isaaclab_isaacsim.sim.spawners.materials import PhysxRigidBodyMaterialCfg
 from isaaclab.utils import configclass
-from isaaclab.utils.math import quat_from_euler_xyz, subtract_frame_transforms
-from isaaclab_assets import CRAZYFLIE_CFG  # isort: skip
+from isaaclab.utils.math import matrix_from_quat, quat_from_euler_xyz, subtract_frame_transforms
 from CrazyPlayGround.controllers import CascadePIDController, load_config, resolve_max_thrust_scale
 
 from ..crazyflie_events import CrazyflieEventCfg
+from ..crazyflie_scene import CrazyflieGroundSceneCfg
 
 _DEFAULT_DRONE_CONFIG = str(
     _pathlib.Path(__file__).resolve().parents[3] / "controllers" / "crazyflie.yaml"
@@ -65,7 +63,7 @@ _DEFAULT_DRONE_CONFIG = str(
 _GATE_X: float = 0.0   # gate plane x-coordinate in env frame
 _GATE_Z: float = 2.0   # gate centre height in env frame
 
-_OBS_DIM_BASE = 16   # quat(4) + lin_vel_b(3) + ang_vel_b(3) + target_rpos_b(3) + gate_rpos_b(3)
+_OBS_DIM_BASE = 21   # rot_mat(9) + lin_vel_b(3) + ang_vel_b(3) + target_rpos_b(3) + gate_rpos_b(3)
 _TIME_ENC_DIM = 4
 
 @configclass
@@ -95,9 +93,10 @@ class FlyThroughEnvCfg(DirectRLEnvCfg):
     state_space: int = 0
 
     sim: SimulationCfg = SimulationCfg(
+        physics=PhysxCfg(),  # pinned: the 2.3.2 engine, not Newton
         dt=1 / 500,
         render_interval=decimation,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
+        physics_material=PhysxRigidBodyMaterialCfg(
             friction_combine_mode="multiply",
             restitution_combine_mode="multiply",
             static_friction=1.0,
@@ -106,9 +105,7 @@ class FlyThroughEnvCfg(DirectRLEnvCfg):
         ),
     )
 
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(
-        num_envs=4096, env_spacing=8.0, replicate_physics=True, clone_in_fabric=True
-    )
+    scene: CrazyflieGroundSceneCfg = CrazyflieGroundSceneCfg(num_envs=4096, env_spacing=8.0)
 
     drone_config_path: str = _DEFAULT_DRONE_CONFIG
     # startup event: PhysX body mass = drone.mass of this yaml (see crazyflie_events.py)
@@ -119,7 +116,7 @@ class VelFlyThroughEnvCfg(FlyThroughEnvCfg):
     """Velocity-controlled fly-through.  Action = [Vx, Vy, Vz] normalised to [-1, 1]."""
 
     action_space: int = 3
-    observation_space: int = _OBS_DIM_BASE + _TIME_ENC_DIM  # 20
+    observation_space: int = _OBS_DIM_BASE + _TIME_ENC_DIM  # 25
     control_mode: str = "velocity"
 
 @configclass
@@ -127,7 +124,7 @@ class AttFlyThroughEnvCfg(FlyThroughEnvCfg):
     """Attitude-controlled fly-through.  Action = [roll, pitch, yaw_rate, thrust] in [-1, 1]."""
 
     action_space: int = 4
-    observation_space: int = _OBS_DIM_BASE + _TIME_ENC_DIM  # 20
+    observation_space: int = _OBS_DIM_BASE + _TIME_ENC_DIM  # 25
     control_mode: str = "attitude"
 
 class FlyThroughEnv(DirectRLEnv):
@@ -183,18 +180,7 @@ class FlyThroughEnv(DirectRLEnv):
         self._camera_initialised = False
 
     def _setup_scene(self):
-        self._robot = Articulation(CRAZYFLIE_CFG.replace(prim_path="/World/envs/env_.*/Robot"))
-
-        spawn_ground_plane(prim_path="/World/ground", cfg=GroundPlaneCfg())
-
-        self.scene.clone_environments(copy_from_source=False)
-        if self.device == "cpu":
-            self.scene.filter_collisions(global_prim_paths=[])
-
-        self.scene.articulations["robot"] = self._robot
-
-        light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
-        light_cfg.func("/World/Light", light_cfg)
+        self._robot = self.scene["robot"]
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._actions = actions.clone().clamp(-1.0, 1.0)
@@ -214,10 +200,10 @@ class FlyThroughEnv(DirectRLEnv):
     def _apply_action(self) -> None:
         root_state = torch.cat(
             [
-                self._robot.data.root_pos_w,      # [E, 3]  world position
-                self._robot.data.root_quat_w,      # [E, 4]  [w, x, y, z]
-                self._robot.data.root_lin_vel_w,   # [E, 3]  world-frame linear velocity
-                self._robot.data.root_ang_vel_b,   # [E, 3]  body-frame angular velocity
+                self._robot.data.root_pos_w.torch,      # [E, 3]  world position
+                self._robot.data.root_quat_w.torch,      # [E, 4]
+                self._robot.data.root_lin_vel_w.torch,   # [E, 3]  world-frame linear velocity
+                self._robot.data.root_ang_vel_b.torch,   # [E, 3]  body-frame angular velocity
             ],
             dim=-1,
         )
@@ -241,20 +227,20 @@ class FlyThroughEnv(DirectRLEnv):
 
         self._thrust_buf[:, 0, 2] = thrust.squeeze(-1)
         self._moment_buf[:, 0, :] = moment
-        self._robot.set_external_force_and_torque(
+        self._robot.permanent_wrench_composer.set_forces_and_torques_index(
             self._thrust_buf, self._moment_buf, body_ids=self._body_id
         )
 
     def _get_observations(self) -> dict:
-        pos_w     = self._robot.data.root_pos_w       # [E, 3]
-        quat_w    = self._robot.data.root_quat_w      # [E, 4]  [w, x, y, z]
-        lin_vel_b = self._robot.data.root_lin_vel_b   # [E, 3]
-        ang_vel_b = self._robot.data.root_ang_vel_b   # [E, 3]
+        pos_w     = self._robot.data.root_pos_w.torch       # [E, 3]
+        quat_w    = self._robot.data.root_quat_w.torch      # [E, 4]
+        lin_vel_b = self._robot.data.root_lin_vel_b.torch   # [E, 3]
+        ang_vel_b = self._robot.data.root_ang_vel_b.torch   # [E, 3]
 
         target_rpos_b, _ = subtract_frame_transforms(pos_w, quat_w, self._target_pos_w)  # [E, 3]
         gate_rpos_b,   _ = subtract_frame_transforms(pos_w, quat_w, self._gate_pos_w)    # [E, 3]
 
-        obs_parts = [quat_w, lin_vel_b, ang_vel_b, target_rpos_b, gate_rpos_b]
+        obs_parts = [matrix_from_quat(quat_w).reshape(-1, 9), lin_vel_b, ang_vel_b, target_rpos_b, gate_rpos_b]
 
         if self.cfg.time_encoding:
             t = (self.episode_length_buf / self.max_episode_length).unsqueeze(-1)  # [E, 1]
@@ -270,7 +256,7 @@ class FlyThroughEnv(DirectRLEnv):
         return {"policy": obs}
 
     def _get_rewards(self) -> torch.Tensor:
-        pos_w = self._robot.data.root_pos_w  # [E, 3]
+        pos_w = self._robot.data.root_pos_w.torch  # [E, 3]
 
         dist_to_target = (self._target_pos_w - pos_w).norm(dim=-1)   # [E]
         r_pos = torch.exp(-self.cfg.reward_distance_scale * dist_to_target)
@@ -289,11 +275,10 @@ class FlyThroughEnv(DirectRLEnv):
             torch.ones_like(dist_to_gate_plane),  # once past gate: full reward
         )
 
-        quat  = self._robot.data.root_quat_w
-        up_z  = 1.0 - 2.0 * (quat[:, 1].pow(2) + quat[:, 2].pow(2))  # [E]
+        up_z  = -self._robot.data.projected_gravity_b.torch[:, 2]  # [E] world z of the body z axis
         r_up  = 0.5 * ((up_z + 1.0) / 2.0).pow(2)
 
-        yaw_rate_sq = self._robot.data.root_ang_vel_b[:, 2].pow(2)   # [E]
+        yaw_rate_sq = self._robot.data.root_ang_vel_b.torch[:, 2].pow(2)   # [E]
         r_spin = 0.5 / (1.0 + yaw_rate_sq)
 
         effort   = self._actions.pow(2).mean(dim=-1)                  # [E]
@@ -312,7 +297,7 @@ class FlyThroughEnv(DirectRLEnv):
         return total
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        pos_w      = self._robot.data.root_pos_w        # [E, 3]
+        pos_w      = self._robot.data.root_pos_w.torch        # [E, 3]
         pos_local  = pos_w - self.scene.env_origins     # env-local frame [E, 3]
 
         crossed_now = pos_w[:, 0] > self._gate_pos_w[:, 0]  # [E]
@@ -343,7 +328,7 @@ class FlyThroughEnv(DirectRLEnv):
 
     def _reset_idx(self, env_ids: Sequence[int] | None):
         if env_ids is None or len(env_ids) == self.num_envs:
-            env_ids = self._robot._ALL_INDICES
+            env_ids = torch.arange(self.num_envs, device=self.device)
 
         extras = self.extras.setdefault("log", {})
         for key, buf in self._episode_sums.items():
@@ -362,7 +347,7 @@ class FlyThroughEnv(DirectRLEnv):
         M       = len(env_ids)
         origins = self.scene.env_origins[env_ids]  # [M, 3]
 
-        default_root = self._robot.data.default_root_state[env_ids].clone()
+        default_root = torch.cat([self._robot.data.default_root_pose.torch, self._robot.data.default_root_vel.torch], dim=-1)[env_ids].clone()
 
         spawn_off = torch.stack(
             [
@@ -382,12 +367,13 @@ class FlyThroughEnv(DirectRLEnv):
         default_root[:, 3:7] = init_quat
         default_root[:, 7:]  = 0.0   # zero initial velocity
 
-        self._robot.write_root_pose_to_sim(default_root[:, :7], env_ids)
-        self._robot.write_root_velocity_to_sim(default_root[:, 7:], env_ids)
+        self._robot.write_root_pose_to_sim_index(root_pose=default_root[:, :7], env_ids=env_ids)
+        self._robot.write_root_velocity_to_sim_index(root_velocity=default_root[:, 7:], env_ids=env_ids)
 
-        joint_pos = self._robot.data.default_joint_pos[env_ids]
-        joint_vel = self._robot.data.default_joint_vel[env_ids]
-        self._robot.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
+        joint_pos = self._robot.data.default_joint_pos.torch[env_ids]
+        joint_vel = self._robot.data.default_joint_vel.torch[env_ids]
+        self._robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
+        self._robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
 
         self._ctrl.reset(env_ids)
 
@@ -450,12 +436,11 @@ class FlyThroughEnv(DirectRLEnv):
     def _init_camera_env0(self):
         """Aim the viewport camera at env 0's gate."""
         import numpy as np
-        from isaacsim.core.utils.viewports import set_camera_view
 
         origin = self.scene.env_origins[0].cpu().numpy()
         look_at = origin + np.array([_GATE_X, 0.0, _GATE_Z], dtype=np.float32)
         eye     = look_at  + np.array([-5.0, -5.0, 3.0],     dtype=np.float32)
-        set_camera_view(eye=eye, target=look_at)
+        self.sim.set_camera_view(eye=eye.tolist(), target=look_at.tolist())
 
     def _set_debug_vis_impl(self, debug_vis: bool):
         if not debug_vis:

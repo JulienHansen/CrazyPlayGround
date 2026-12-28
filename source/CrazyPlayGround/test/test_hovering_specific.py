@@ -58,24 +58,24 @@ def test_warmup_hold():
         env.reset()
         env.step(fill(env))
         start(env)
-        spawn = env._robot.data.root_pos_w.clone()
+        spawn = env._robot.data.root_pos_w.torch.clone()
         torch.testing.assert_close(spawn, env._spawn_pos_w)
         g = torch.tensor(env.sim.cfg.gravity).norm().item()
-        torch.testing.assert_close(env._hold_force, env._robot.root_physx_view.get_masses().sum(1).to(env.device) * g)
+        torch.testing.assert_close(env._hold_force, env._robot.data.body_mass.torch.sum(1) * g)
         composer, b = env._robot.instantaneous_wrench_composer, env._body_id[0]
         A = [fill(env)]
         for _ in range(d):
             A.append(rand_cmd(env))
             _, reward, *_ = env.step(A[-1])
             assert env._hold_cmd.all()
-            torch.testing.assert_close(env._robot.data.root_pos_w, spawn, atol=1e-4, rtol=0.0)
-            torch.testing.assert_close(env._robot.data.root_lin_vel_w, torch.zeros(N, 3, device=env.device), atol=1e-3, rtol=0.0)
+            torch.testing.assert_close(env._robot.data.root_pos_w.torch, spawn, atol=1e-4, rtol=0.0)
+            torch.testing.assert_close(env._robot.data.root_lin_vel_w.torch, torch.zeros(N, 3, device=env.device), atol=1e-3, rtol=0.0)
             torch.testing.assert_close(env._thrust[:, 0, 2], env._hold_force)
             assert not env._moment.any()
             # only the action-rate term (0 here: its weight is 0 by default)
             assert not reward.any()
         env._apply_action()  # still held: nothing on top of the hold force
-        assert not composer.composed_force_as_torch[:, b].any() and not composer.composed_torque_as_torch[:, b].any()
+        assert not composer.out_force_b.torch[:, b].any() and not composer.out_torque_b.torch[:, b].any()
         composer.reset()
 
         # step d + 1: the controller gets the first command; wind, scaling and reward are back
@@ -84,9 +84,9 @@ def test_warmup_hold():
         torch.testing.assert_close(env._actions, A[1])
         assert reward.all()
         env._apply_action()
-        wind_b = quat_apply_inverse(env._robot.data.body_link_quat_w[:, b], env.wind_force_world)
+        wind_b = quat_apply_inverse(env._robot.data.body_link_quat_w.torch[:, b], env.wind_force_world)
         torch.testing.assert_close(
-            composer.composed_force_as_torch[:, b], wind_b + (env.thrust_scale[:, None] - 1) * env._thrust[:, 0]
+            composer.out_force_b.torch[:, b], wind_b + (env.thrust_scale[:, None] - 1) * env._thrust[:, 0]
         )
         composer.reset()
 
@@ -99,7 +99,7 @@ def test_warmup_hold():
             _, reward, *_ = env.step(rand_cmd(env))
             assert env._hold_cmd.tolist() == [True] + [False] * (N - 1)
             assert reward[0] == 0.0 and reward[1:].all()
-            torch.testing.assert_close(env._robot.data.root_pos_w[0], new_spawn, atol=1e-4, rtol=0.0)
+            torch.testing.assert_close(env._robot.data.root_pos_w.torch[0], new_spawn, atol=1e-4, rtol=0.0)
         env.step(rand_cmd(env))
         assert not env._hold_cmd.any()
     finally:
@@ -122,7 +122,7 @@ def test_step_metrics_recorded():
         } <= log.keys()
         assert "Curriculum/progress" not in log  # the curriculum is off by default
         assert not {"Metrics/" + k for k in METRIC_KEYS} & log.keys()  # the first reset ends no episode
-        spawn, goal = env._robot.data.root_pos_w.clone(), env._desired_pos_w.clone()
+        spawn, goal = env._robot.data.root_pos_w.torch.clone(), env._desired_pos_w.clone()
         torch.testing.assert_close(env._spawn_pos_w, spawn)
         calls = spy_step_response(env)
         steps = env.max_episode_length - 1  # the timeout fires on this step
@@ -130,7 +130,7 @@ def test_step_metrics_recorded():
         for _ in range(steps):
             cmd = 1.5 * rand_cmd(env)  # partly outside [-1, 1]: the effort uses the clamped command
             env.step(cmd)
-            pos.append(env._robot.data.root_pos_w.clone())
+            pos.append(env._robot.data.root_pos_w.torch.clone())
             effort_sum += cmd.clamp(-1.0, 1.0).square().sum(1)
         assert len(calls) == 1  # one reset, of every env, at the timeout
         traj, m, log = calls[0]["traj"], calls[0]["step_metrics"], calls[0]["log"]

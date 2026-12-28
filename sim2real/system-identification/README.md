@@ -51,9 +51,9 @@ python sim2real/system-identification/plot_step_response.py flights/excite_x.par
 `excite_hover_sim.py` flies the same excitation (same `excitation.py` signal, P hold and flags) on the Isaac Lab `Vel-Hovering` plant, with no policy. The step plus the P hold is the env action, tracked by the cascade PID at its velocity level like the firmware velocity PID. The recording has the real flight's columns, so the two tools above read both.
 
 ```bash
-# On a machine with Isaac Lab (local: conda activate DragonFly; in Docker: /workspace/isaaclab/isaaclab.sh -p ... --headless)
+# On a machine with Isaac Lab (local: conda activate DragonFly; in Docker: /opt/isaaclab-venv/bin/python ...)
 python sim2real/system-identification/excite_hover_sim.py --record-path flights/sim_excite_x.parquet \
-    --exc-axis x --exc-amp 0.2 --exc-step 1.0 --exc-recover 4 --duration 90 --headless \
+    --exc-axis x --exc-amp 0.2 --exc-step 1.0 --exc-recover 4 --duration 90 \
     [env.action_latency_steps=4 ...]
 python sim2real/system-identification/measure_delay_noise.py flights/excite_x.parquet flights/sim_excite_x.parquet
 python sim2real/system-identification/plot_step_response.py flights/excite_x.parquet flights/sim_excite_x.parquet --out flights/real_vs_sim_x.png
@@ -66,7 +66,7 @@ python sim2real/system-identification/plot_step_response.py flights/excite_x.par
 | `--seed`                     | 42              |                                                 |
 | `--exc-*`, `--duration`      | as above        | latency × 10 ms must stay below `--exc-step`    |
 | `--record-path`              | required        | parent folders are created                      |
-| `--headless`                 | off             | mandatory without a display                     |
+| `--headless`                 | off             | ignored: Isaac Lab 3 runs headless unless `--viz kit` |
 
 Trailing `env.*=value` arguments are Hydra overrides of the simulated plant, e.g. the line `measure_delay_noise.py` prints. `--target` is relative to the env origin; the drone starts at rest on it. The Parquet footer holds `source=sim`, the env knobs and the excitation.
 

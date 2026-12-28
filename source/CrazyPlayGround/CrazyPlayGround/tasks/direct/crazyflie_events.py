@@ -42,26 +42,17 @@ def set_total_mass(
     """
     if mass is None:
         mass = load_config(env.cfg.drone_config_path).physics.mass
-    if env_ids is None:
-        env_ids = torch.arange(env.scene.num_envs, device="cpu")
-    else:
-        env_ids = env_ids.cpu()
     for name, asset in env.scene.articulations.items():
-        view = asset.root_physx_view
-        masses = view.get_masses()      # (num_envs, num_bodies) [kg], CPU
-        inertias = view.get_inertias()  # (num_envs, num_bodies, 9) [kg·m²], CPU
-        usd_total = masses[env_ids].sum(dim=1, keepdim=True)  # (len(env_ids), 1)
+        ids = torch.arange(env.scene.num_envs, device=asset.device) if env_ids is None else env_ids.to(asset.device)
+        masses = asset.data.body_mass.torch[ids]        # (len(ids), num_bodies) [kg]
+        inertias = asset.data.body_inertia.torch[ids]   # (len(ids), num_bodies, 9) [kg·m²]
+        usd_total = masses.sum(dim=1, keepdim=True)     # (len(ids), 1)
         ratio = mass / usd_total
-        masses[env_ids] = masses[env_ids] * ratio
-        inertias[env_ids] = inertias[env_ids] * ratio.unsqueeze(-1)
-        view.set_masses(masses, env_ids)
-        view.set_inertias(inertias, env_ids)
-        # reset-time mass DR draws around the defaults
-        asset.data.default_mass[env_ids] = masses[env_ids].to(asset.data.default_mass.device)
-        asset.data.default_inertia[env_ids] = inertias[env_ids].to(asset.data.default_inertia.device)
+        asset.set_masses_index(masses=masses * ratio, env_ids=ids)
+        asset.set_inertias_index(inertias=inertias * ratio.unsqueeze(-1), env_ids=ids)
         logger.info(
             "set_total_mass: %s total mass %.5f kg (USD) -> %.5f kg (%d envs)",
-            name, usd_total.mean().item(), mass, len(env_ids),
+            name, usd_total.mean().item(), mass, len(ids),
         )
 
 

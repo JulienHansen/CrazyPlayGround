@@ -21,7 +21,7 @@ then plot it with **`plot_trajectory_eval.py`** (numpy, pyarrow, matplotlib): pe
 time-series figure, plus a summary across labels. Lines are IQMs, bands 10–90 %; same label = pooled (files must share `dt`; files whose episodes all crashed early pool too).
 
 ```bash
-python scripts/skrl/play.py --task Vel-Tracking --headless --checkpoint <ckpt> --eval_csv out/run.csv [env.<field>=<value> ...]
+python scripts/skrl/play.py --task Vel-Tracking --checkpoint <ckpt> --eval_csv out/run.csv [env.<field>=<value> ...]
 python sim_eval/single_drone_exec/traj_tracking/plot_trajectory_eval.py out/*.parquet [--name <name>]
 ```
 

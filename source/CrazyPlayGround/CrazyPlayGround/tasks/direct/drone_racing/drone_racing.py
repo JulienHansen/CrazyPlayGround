@@ -17,8 +17,8 @@ Track:
   On each reset each drone spawns 2.5 m behind a randomly chosen gate,
   facing it — giving diverse start states and avoiding gate mesh collisions.
 
-Observation (20-D):
-  quat_w        (4)  orientation [w, x, y, z] in world frame
+Observation (25-D):
+  rot_mat       (9)  body-to-world rotation matrix, row-major
   lin_vel_b     (3)  body-frame linear velocity
   ang_vel_b     (3)  body-frame angular velocity
   curr_gate_b   (3)  current target gate position in body frame
@@ -58,18 +58,16 @@ from collections.abc import Sequence
 
 import torch
 
-import isaaclab.sim as sim_utils
-from isaaclab.assets import Articulation
 from isaaclab.envs import DirectRLEnv, DirectRLEnvCfg
-from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
-from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
+from isaaclab_isaacsim.physics import PhysxCfg
+from isaaclab_isaacsim.sim.spawners.materials import PhysxRigidBodyMaterialCfg
 from isaaclab.utils import configclass
-from isaaclab.utils.math import quat_from_euler_xyz, subtract_frame_transforms
-from isaaclab_assets import CRAZYFLIE_CFG  # isort: skip
+from isaaclab.utils.math import matrix_from_quat, quat_from_euler_xyz, subtract_frame_transforms
 from CrazyPlayGround.controllers import CascadePIDController, load_config, resolve_max_thrust_scale
 
 from ..crazyflie_events import CrazyflieEventCfg
+from ..crazyflie_scene import CrazyflieGroundSceneCfg
 from .track_generator import spawn_track
 
 _DEFAULT_DRONE_CONFIG = str(
@@ -118,7 +116,7 @@ _TRACK_CONFIG: dict = {
     for g in range(_NUM_GATES)
 }
 
-_OBS_BASE: int = 16   # quat(4) + lin_vel_b(3) + ang_vel_b(3) + curr_gate_b(3) + next_gate_b(3)
+_OBS_BASE: int = 21   # rot_mat(9) + lin_vel_b(3) + ang_vel_b(3) + curr_gate_b(3) + next_gate_b(3)
 _TIME_DIM: int = 4
 
 @configclass
@@ -147,9 +145,10 @@ class DroneRacingEnvCfg(DirectRLEnvCfg):
     state_space: int = 0
 
     sim: SimulationCfg = SimulationCfg(
+        physics=PhysxCfg(),  # pinned: the 2.3.2 engine, not Newton
         dt=1.0 / 500.0,
         render_interval=decimation,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
+        physics_material=PhysxRigidBodyMaterialCfg(
             friction_combine_mode="multiply",
             restitution_combine_mode="multiply",
             static_friction=1.0,
@@ -158,9 +157,7 @@ class DroneRacingEnvCfg(DirectRLEnvCfg):
         ),
     )
 
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(
-        num_envs=4096, env_spacing=0.001, replicate_physics=True
-    )
+    scene: CrazyflieGroundSceneCfg = CrazyflieGroundSceneCfg(num_envs=4096, env_spacing=0.001)
 
     drone_config_path: str = _DEFAULT_DRONE_CONFIG
     # startup event: PhysX body mass = drone.mass of this yaml (see crazyflie_events.py)
@@ -171,7 +168,7 @@ class VelDroneRacingEnvCfg(DroneRacingEnvCfg):
     """Velocity-controlled racing.  Action = [Vx, Vy, Vz] in [-1, 1]."""
 
     action_space: int = 3
-    observation_space: int = _OBS_BASE + _TIME_DIM  # 20
+    observation_space: int = _OBS_BASE + _TIME_DIM  # 25
     control_mode: str = "velocity"
 
 @configclass
@@ -179,7 +176,7 @@ class AttDroneRacingEnvCfg(DroneRacingEnvCfg):
     """Attitude-controlled racing.  Action = [roll, pitch, yaw_rate, thrust] in [-1, 1]."""
 
     action_space: int = 4
-    observation_space: int = _OBS_BASE + _TIME_DIM  # 20
+    observation_space: int = _OBS_BASE + _TIME_DIM  # 25
     control_mode: str = "attitude"
 
 class DroneRacingEnv(DirectRLEnv):
@@ -245,20 +242,8 @@ class DroneRacingEnv(DirectRLEnv):
         self._camera_initialised = False
 
     def _setup_scene(self):
-        self._robot = Articulation(CRAZYFLIE_CFG.replace(prim_path="/World/envs/env_.*/Robot"))
-
+        self._robot = self.scene["robot"]
         spawn_track(_TRACK_CONFIG)
-
-        spawn_ground_plane(prim_path="/World/ground", cfg=GroundPlaneCfg())
-
-        self.scene.clone_environments(copy_from_source=False)
-        if self.device == "cpu":
-            self.scene.filter_collisions(global_prim_paths=["/World/ground"])
-
-        self.scene.articulations["robot"] = self._robot
-
-        light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
-        light_cfg.func("/World/Light", light_cfg)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._actions = actions.clone().clamp(-1.0, 1.0)
@@ -277,10 +262,10 @@ class DroneRacingEnv(DirectRLEnv):
     def _apply_action(self) -> None:
         root_state = torch.cat(
             [
-                self._robot.data.root_pos_w,
-                self._robot.data.root_quat_w,
-                self._robot.data.root_lin_vel_w,
-                self._robot.data.root_ang_vel_b,
+                self._robot.data.root_pos_w.torch,
+                self._robot.data.root_quat_w.torch,
+                self._robot.data.root_lin_vel_w.torch,
+                self._robot.data.root_ang_vel_b.torch,
             ],
             dim=-1,
         )
@@ -304,15 +289,15 @@ class DroneRacingEnv(DirectRLEnv):
 
         self._thrust_buf[:, 0, 2] = thrust.squeeze(-1)
         self._moment_buf[:, 0, :] = moment
-        self._robot.set_external_force_and_torque(
+        self._robot.permanent_wrench_composer.set_forces_and_torques_index(
             self._thrust_buf, self._moment_buf, body_ids=self._body_id
         )
 
     def _get_observations(self) -> dict:
-        pos_w     = self._robot.data.root_pos_w       # [E, 3]
-        quat_w    = self._robot.data.root_quat_w      # [E, 4]  [w, x, y, z]
-        lin_vel_b = self._robot.data.root_lin_vel_b   # [E, 3]
-        ang_vel_b = self._robot.data.root_ang_vel_b   # [E, 3]
+        pos_w     = self._robot.data.root_pos_w.torch       # [E, 3]
+        quat_w    = self._robot.data.root_quat_w.torch      # [E, 4]
+        lin_vel_b = self._robot.data.root_lin_vel_b.torch   # [E, 3]
+        ang_vel_b = self._robot.data.root_ang_vel_b.torch   # [E, 3]
 
         curr_gate_w = self._gate_center_pos[self._gate_idx]                      # [E, 3]
         next_gate_w = self._gate_center_pos[(self._gate_idx + 1) % _NUM_GATES]  # [E, 3]
@@ -324,12 +309,12 @@ class DroneRacingEnv(DirectRLEnv):
         time_enc = t.expand(-1, _TIME_DIM)                                      # [E, 4]
 
         obs = torch.cat(
-            [quat_w, lin_vel_b, ang_vel_b, curr_gate_b, next_gate_b, time_enc], dim=-1
+            [matrix_from_quat(quat_w).reshape(-1, 9), lin_vel_b, ang_vel_b, curr_gate_b, next_gate_b, time_enc], dim=-1
         )
         return {"policy": obs}
 
     def _get_rewards(self) -> torch.Tensor:
-        pos_w = self._robot.data.root_pos_w  # [E, 3]
+        pos_w = self._robot.data.root_pos_w.torch  # [E, 3]
 
         curr_gate_w = self._gate_center_pos[self._gate_idx]          # [E, 3]
         gate_normal = self._gate_world_normal[self._gate_idx]        # [E, 3]
@@ -361,7 +346,7 @@ class DroneRacingEnv(DirectRLEnv):
         self._prev_dist = curr_dist.detach().clone()
         self._episode_sums["progress"] += r_progress.clamp(min=0.0)
 
-        lin_vel_w = self._robot.data.root_lin_vel_w                    # [E, 3]
+        lin_vel_w = self._robot.data.root_lin_vel_w.torch                    # [E, 3]
         to_gate   = new_diff / (curr_dist.unsqueeze(-1) + 1e-6)       # unit vec drone→gate
         speed_toward = torch.sum(lin_vel_w * (-to_gate), dim=-1).clamp(min=0.0)
         r_speed = self.cfg.speed_bonus_scale * speed_toward
@@ -370,11 +355,10 @@ class DroneRacingEnv(DirectRLEnv):
         time_bonus = torch.exp(-self._steps_since_gate / 200.0)
         r_gate_pass = crossed.float() * self.cfg.gate_pass_reward * (1.0 + time_bonus)
 
-        quat = self._robot.data.root_quat_w
-        up_z = 1.0 - 2.0 * (quat[:, 1].pow(2) + quat[:, 2].pow(2))
+        up_z = -self._robot.data.projected_gravity_b.torch[:, 2]  # world z of the body z axis
         r_up = 0.15 * ((up_z + 1.0) / 2.0).pow(2)
 
-        omega_z = self._robot.data.root_ang_vel_b[:, 2]
+        omega_z = self._robot.data.root_ang_vel_b.torch[:, 2]
         r_spin  = 0.05 / (1.0 + omega_z.pow(2))
 
         r_effort = -self.cfg.effort_weight * self._actions.pow(2).mean(dim=-1)
@@ -392,7 +376,7 @@ class DroneRacingEnv(DirectRLEnv):
         return total
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        pos_w = self._robot.data.root_pos_w
+        pos_w = self._robot.data.root_pos_w.torch
 
         terminated = (
             (pos_w[:, 2] < 0.3)
@@ -406,7 +390,7 @@ class DroneRacingEnv(DirectRLEnv):
 
     def _reset_idx(self, env_ids: Sequence[int] | None):
         if env_ids is None or len(env_ids) == self.num_envs:
-            env_ids = self._robot._ALL_INDICES
+            env_ids = torch.arange(self.num_envs, device=self.device)
 
         extras = self.extras.setdefault("log", {})
         for key, buf in self._episode_sums.items():
@@ -438,17 +422,18 @@ class DroneRacingEnv(DirectRLEnv):
         yaw   = gate_yaws + torch.empty(M, device=self.device).uniform_(-0.1, 0.1) * math.pi
         init_quat = quat_from_euler_xyz(roll, pitch, yaw)
 
-        default_root = self._robot.data.default_root_state[env_ids].clone()
+        default_root = torch.cat([self._robot.data.default_root_pose.torch, self._robot.data.default_root_vel.torch], dim=-1)[env_ids].clone()
         default_root[:, :3]  = spawn_pos_w
         default_root[:, 3:7] = init_quat
         default_root[:, 7:]  = 0.0
 
-        self._robot.write_root_pose_to_sim(default_root[:, :7], env_ids)
-        self._robot.write_root_velocity_to_sim(default_root[:, 7:], env_ids)
+        self._robot.write_root_pose_to_sim_index(root_pose=default_root[:, :7], env_ids=env_ids)
+        self._robot.write_root_velocity_to_sim_index(root_velocity=default_root[:, 7:], env_ids=env_ids)
 
-        joint_pos = self._robot.data.default_joint_pos[env_ids]
-        joint_vel = self._robot.data.default_joint_vel[env_ids]
-        self._robot.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
+        joint_pos = self._robot.data.default_joint_pos.torch[env_ids]
+        joint_vel = self._robot.data.default_joint_vel.torch[env_ids]
+        self._robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
+        self._robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
 
         self._ctrl.reset(env_ids)
 
@@ -477,12 +462,11 @@ class DroneRacingEnv(DirectRLEnv):
     def _init_camera(self):
         """Aim the viewport camera at the track from a high angle."""
         import numpy as np
-        from isaacsim.core.utils.viewports import set_camera_view
 
         center = self._gate_world_pos.mean(0).cpu().numpy()
         look_at = center.copy()
         eye     = look_at + np.array([0.0, -14.0, 10.0], dtype=np.float32)
-        set_camera_view(eye=eye, target=look_at)
+        self.sim.set_camera_view(eye=eye.tolist(), target=look_at.tolist())
 
     def _set_debug_vis_impl(self, debug_vis: bool):
         if not debug_vis:

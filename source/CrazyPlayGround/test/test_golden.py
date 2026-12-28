@@ -76,7 +76,7 @@ def rollout(cfg_cls, knobs) -> dict[str, torch.Tensor]:
         return {
             "obs": torch.stack(obs_seq).cpu(),         # (STEPS + 1, N, D)
             "reward": torch.stack(reward_seq).cpu(),   # (STEPS, N)
-            "pos": (env._robot.data.root_pos_w - env.scene.env_origins).cpu(),  # (N, 3) final, env frame, m
+            "pos": (env._robot.data.root_pos_w.torch - env.scene.env_origins).cpu(),  # (N, 3) final, env frame, m
             "log": log,                                # extras["log"] after the forced reset
         }
     finally:

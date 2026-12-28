@@ -19,6 +19,7 @@ from CrazyPlayGround.tasks.direct.hovering.hovering_env import (
 from CrazyPlayGround.tasks.direct.track.tracking_env import (
     AttTrackingEnvCfg,
     PosTrackingEnvCfg,
+    RateTrackingEnvCfg,
     TrackingEnv,
     TrackingEnvCfg,
     VelTrackingEnvCfg,
@@ -32,9 +33,10 @@ ENVS = [
     ("Vel-Hovering", VelHoveringEnvCfg, HoveringEnv, 3, 6),
     ("Att-Hovering", AttHoveringEnvCfg, HoveringEnv, 4, 18),
     ("Rate-Hovering", RateHoveringEnvCfg, HoveringEnv, 4, 18),
-    ("Pos-Tracking", PosTrackingEnvCfg, TrackingEnv, 3, 22),
-    ("Vel-Tracking", VelTrackingEnvCfg, TrackingEnv, 3, 22),
-    ("Att-Tracking", AttTrackingEnvCfg, TrackingEnv, 4, 22),
+    ("Pos-Tracking", PosTrackingEnvCfg, TrackingEnv, 3, 27),
+    ("Vel-Tracking", VelTrackingEnvCfg, TrackingEnv, 3, 27),
+    ("Att-Tracking", AttTrackingEnvCfg, TrackingEnv, 4, 27),
+    ("Rate-Tracking", RateTrackingEnvCfg, TrackingEnv, 4, 27),
 ]
 
 
@@ -68,19 +70,19 @@ def frame(env) -> torch.Tensor:
 
     Returns:
         (num_envs, frame dim): Hovering [lin_vel_b, goal_b(, rot_mat(9), ang_vel_b)];
-        Tracking [future waypoints_b (3F), lin_vel_b, ang_vel_b, quat_w].
+        Tracking [future waypoints_b (3F), lin_vel_b, ang_vel_b, rot_mat(9)].
     """
     data = env._robot.data
-    pos_w, quat = data.root_pos_w, data.root_quat_w
+    pos_w, quat = data.root_pos_w.torch, data.root_quat_w.torch
     if isinstance(env, TrackingEnv):
-        ids = env._robot._ALL_INDICES
+        ids = torch.arange(env.num_envs, device=env.device)
         waypoints_w = env._compute_traj(env.cfg.future_traj_steps, ids, env.cfg.traj_step_size)
         rpos = [subtract_frame_transforms(pos_w, quat, waypoints_w[:, i])[0] for i in range(env.cfg.future_traj_steps)]
-        return torch.cat(rpos + [data.root_lin_vel_b, data.root_ang_vel_b, quat], dim=-1)
+        return torch.cat(rpos + [data.root_lin_vel_b.torch, data.root_ang_vel_b.torch, matrix_from_quat(quat).reshape(env.num_envs, 9)], dim=-1)
     goal_b, _ = subtract_frame_transforms(pos_w, quat, env._desired_pos_w)
-    parts = [data.root_lin_vel_b, goal_b]
+    parts = [data.root_lin_vel_b.torch, goal_b]
     if env.cfg.obs_attitude:
-        parts += [matrix_from_quat(quat).reshape(env.num_envs, 9), data.root_ang_vel_b]
+        parts += [matrix_from_quat(quat).reshape(env.num_envs, 9), data.root_ang_vel_b.torch]
     return torch.cat(parts, dim=-1)
 
 
@@ -119,7 +121,7 @@ def held(env) -> torch.Tensor:
 def target_w(env) -> torch.Tensor:
     """(num_envs, 3) world-frame point the distance reward is scored against, m."""
     if isinstance(env, TrackingEnv):
-        return env._current_ref_w(env._robot._ALL_INDICES)
+        return env._current_ref_w(torch.arange(env.num_envs, device=env.device))
     return env._desired_pos_w
 
 

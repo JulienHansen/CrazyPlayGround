@@ -11,18 +11,18 @@ Two control modes are provided via sub-configs:
 
 Each drone is a separate MARL agent (cooperative task, shared reward).
 
-Observation per drone (25-D):
+Observation per drone (30-D):
   target_pos_b  (3)       — formation target for this drone in its body frame
   lin_vel_b     (3)       — body-frame linear velocity
   ang_vel_b     (3)       — body-frame angular velocity
-  quat          (4)       — orientation [w, x, y, z]
+  rot_mat       (9)       — body-to-world rotation matrix, row-major
   rel_pos_b_j   (3 each)  — positions of the other 3 drones in this drone's body frame
   dist_j        (1 each)  — distances to the other 3 drones
-  => 13 + 3 * (3 + 1) = 25
+  => 18 + 3 * (3 + 1) = 30
 
-Global state (52-D, for MAPPO):
-  per drone: pos(3) + quat(4) + lin_vel_b(3) + ang_vel_b(3) = 13
-  total: 4 * 13 = 52
+Global state (72-D, for MAPPO):
+  per drone: pos(3) + rot_mat(9) + lin_vel_b(3) + ang_vel_b(3) = 18
+  total: 4 * 18 = 72
 
 Reward (cooperative — all agents receive the same scalar):
   r_formation  : 1 / (1 + (hausdorff * 1.6)^2)
@@ -40,18 +40,17 @@ from collections.abc import Sequence
 import gymnasium as gym
 import torch
 
-import isaaclab.sim as sim_utils
-from isaaclab.assets import Articulation, ArticulationCfg
+from isaaclab.assets import Articulation
 from isaaclab.envs import DirectMARLEnv, DirectMARLEnvCfg
-from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
-from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
+from isaaclab_isaacsim.physics import PhysxCfg
+from isaaclab_isaacsim.sim.spawners.materials import PhysxRigidBodyMaterialCfg
 from isaaclab.utils import configclass
-from isaaclab.utils.math import subtract_frame_transforms
-from isaaclab_assets import CRAZYFLIE_CFG  # isort: skip
+from isaaclab.utils.math import matrix_from_quat, subtract_frame_transforms
 from CrazyPlayGround.controllers import CascadePIDController, load_config, resolve_max_thrust_scale
 
 from ..crazyflie_events import CrazyflieEventCfg
+from ..crazyflie_scene import FourCrazyfliesSceneCfg
 
 _DEFAULT_DRONE_CONFIG = str(
     _pathlib.Path(__file__).resolve().parents[3] / "controllers" / "crazyflie.yaml"
@@ -79,8 +78,8 @@ FORMATIONS: dict[str, list[list[float]]] = {
 }
 
 _N = 4
-_OBS_DIM = 13 + (_N - 1) * 4   # 13 + 12 = 25
-_STATE_DIM = _N * 13            # 52
+_OBS_DIM = 18 + (_N - 1) * 4   # 18 + 12 = 30
+_STATE_DIM = _N * 18            # 72
 _AGENT_NAMES = [f"drone_{i}" for i in range(_N)]
 
 @configclass
@@ -104,9 +103,10 @@ class FormationEnvCfg(DirectMARLEnvCfg):
     ang_vel_penalty_scale: float = -0.02
 
     sim: SimulationCfg = SimulationCfg(
+        physics=PhysxCfg(),  # pinned: the 2.3.2 engine, not Newton
         dt=1 / 500,
         render_interval=decimation,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
+        physics_material=PhysxRigidBodyMaterialCfg(
             friction_combine_mode="multiply",
             restitution_combine_mode="multiply",
             static_friction=1.0,
@@ -115,9 +115,7 @@ class FormationEnvCfg(DirectMARLEnvCfg):
         ),
     )
 
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(
-        num_envs=512, env_spacing=8.0, replicate_physics=True, clone_in_fabric=True
-    )
+    scene: FourCrazyfliesSceneCfg = FourCrazyfliesSceneCfg(num_envs=512, env_spacing=8.0)
 
     drone_config_path: str = _DEFAULT_DRONE_CONFIG
     # startup event: PhysX body mass = drone.mass of this yaml (see crazyflie_events.py)
@@ -208,24 +206,7 @@ class FormationEnv(DirectMARLEnv):
         self._formation_drawn = False
 
     def _setup_scene(self):
-        self._robots: list[Articulation] = []
-        for i in range(_N):
-            robot = Articulation(
-                CRAZYFLIE_CFG.replace(prim_path=f"/World/envs/env_.*/Robot_{i}")
-            )
-            self._robots.append(robot)
-
-        spawn_ground_plane(prim_path="/World/ground", cfg=GroundPlaneCfg())
-
-        self.scene.clone_environments(copy_from_source=False)
-        if self.device == "cpu":
-            self.scene.filter_collisions(global_prim_paths=[])
-
-        for i, robot in enumerate(self._robots):
-            self.scene.articulations[f"robot_{i}"] = robot
-
-        light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
-        light_cfg.func("/World/Light", light_cfg)
+        self._robots: list[Articulation] = [self.scene[f"robot_{i}"] for i in range(_N)]
 
     def _pre_physics_step(self, actions: dict[str, torch.Tensor]) -> None:
         for i, agent in enumerate(self.cfg.possible_agents):
@@ -249,10 +230,10 @@ class FormationEnv(DirectMARLEnv):
         for i, robot in enumerate(self._robots):
             root_state = torch.cat(
                 [
-                    robot.data.root_pos_w,
-                    robot.data.root_quat_w,
-                    robot.data.root_lin_vel_w,
-                    robot.data.root_ang_vel_b,
+                    robot.data.root_pos_w.torch,
+                    robot.data.root_quat_w.torch,
+                    robot.data.root_lin_vel_w.torch,
+                    robot.data.root_ang_vel_b.torch,
                 ],
                 dim=-1,
             )
@@ -276,15 +257,15 @@ class FormationEnv(DirectMARLEnv):
 
             self._thrust[i][:, 0, 2] = thrust.squeeze(-1)
             self._moment[i][:, 0, :] = moment
-            robot.set_external_force_and_torque(
+            robot.permanent_wrench_composer.set_forces_and_torques_index(
                 self._thrust[i], self._moment[i], body_ids=self._body_ids[i]
             )
 
     def _get_observations(self) -> dict[str, torch.Tensor]:
-        positions  = [r.data.root_pos_w    for r in self._robots]   # list of [E, 3]
-        quats      = [r.data.root_quat_w   for r in self._robots]   # list of [E, 4]
-        lin_vels_b = [r.data.root_lin_vel_b for r in self._robots]  # list of [E, 3]
-        ang_vels_b = [r.data.root_ang_vel_b for r in self._robots]  # list of [E, 3]
+        positions  = [r.data.root_pos_w.torch    for r in self._robots]   # list of [E, 3]
+        quats      = [r.data.root_quat_w.torch   for r in self._robots]   # list of [E, 4]
+        lin_vels_b = [r.data.root_lin_vel_b.torch for r in self._robots]  # list of [E, 3]
+        ang_vels_b = [r.data.root_ang_vel_b.torch for r in self._robots]  # list of [E, 3]
 
         obs: dict[str, torch.Tensor] = {}
 
@@ -303,7 +284,7 @@ class FormationEnv(DirectMARLEnv):
                 rel_parts.append(dist)
 
             obs[agent] = torch.cat(
-                [target_b, lin_vels_b[i], ang_vels_b[i], quats[i]] + rel_parts, dim=-1
+                [target_b, lin_vels_b[i], ang_vels_b[i], matrix_from_quat(quats[i]).reshape(-1, 9)] + rel_parts, dim=-1
             )
 
         return obs
@@ -313,12 +294,12 @@ class FormationEnv(DirectMARLEnv):
         parts: list[torch.Tensor] = []
         for r in self._robots:
             parts.extend(
-                [r.data.root_pos_w, r.data.root_quat_w, r.data.root_lin_vel_b, r.data.root_ang_vel_b]
+                [r.data.root_pos_w.torch, matrix_from_quat(r.data.root_quat_w.torch).reshape(-1, 9), r.data.root_lin_vel_b.torch, r.data.root_ang_vel_b.torch]
             )
-        return torch.cat(parts, dim=-1)  # [E, N*13]
+        return torch.cat(parts, dim=-1)  # [E, N*18]
 
     def _get_rewards(self) -> dict[str, torch.Tensor]:
-        positions = torch.stack([r.data.root_pos_w for r in self._robots], dim=1)  # [E, N, 3]
+        positions = torch.stack([r.data.root_pos_w.torch for r in self._robots], dim=1)  # [E, N, 3]
 
         pos_c = positions - positions.mean(dim=1, keepdim=True)  # [E, N, 3]
         des_c = (
@@ -342,7 +323,7 @@ class FormationEnv(DirectMARLEnv):
         r_sep  = (min_dist / self.cfg.safe_distance).clamp(0.0, 1.0) ** 2
 
         ang_vel_sq = sum(
-            torch.sum(torch.square(r.data.root_ang_vel_b), dim=1) for r in self._robots
+            torch.sum(torch.square(r.data.root_ang_vel_b.torch), dim=1) for r in self._robots
         ) / _N  # [E], mean over drones
 
         total = r_sep * (
@@ -357,7 +338,7 @@ class FormationEnv(DirectMARLEnv):
         return {a: total for a in self.cfg.possible_agents}
 
     def _get_dones(self) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-        positions = torch.stack([r.data.root_pos_w for r in self._robots], dim=1)  # [E, N, 3]
+        positions = torch.stack([r.data.root_pos_w.torch for r in self._robots], dim=1)  # [E, N, 3]
 
         too_low  = (positions[:, :, 2] < 0.15).any(dim=1)   # [E]
         too_high = (positions[:, :, 2] > 3.5).any(dim=1)
@@ -378,7 +359,7 @@ class FormationEnv(DirectMARLEnv):
 
     def _reset_idx(self, env_ids: Sequence[int] | None):
         if env_ids is None or len(env_ids) == self.num_envs:
-            env_ids = self._robots[0]._ALL_INDICES
+            env_ids = torch.arange(self.num_envs, device=self.device)
 
         extras = self.extras.setdefault("log", {})
         for key, buf in self._episode_sums.items():
@@ -397,7 +378,7 @@ class FormationEnv(DirectMARLEnv):
         for i, robot in enumerate(self._robots):
             target_w = self.scene.env_origins[env_ids] + self._formation_shape[i]  # [M, 3]
 
-            default_root = robot.data.default_root_state[env_ids].clone()
+            default_root = torch.cat([robot.data.default_root_pose.torch, robot.data.default_root_vel.torch], dim=-1)[env_ids].clone()
 
             spawn = default_root.clone()
             spawn[:, :3] = target_w
@@ -406,12 +387,13 @@ class FormationEnv(DirectMARLEnv):
             spawn[:, 2] += torch.empty(len(env_ids), device=self.device).uniform_(-0.2, 0.2)
             spawn[:, 2]  = spawn[:, 2].clamp(min=0.3)
 
-            joint_pos = robot.data.default_joint_pos[env_ids]
-            joint_vel = robot.data.default_joint_vel[env_ids]
+            joint_pos = robot.data.default_joint_pos.torch[env_ids]
+            joint_vel = robot.data.default_joint_vel.torch[env_ids]
 
-            robot.write_root_pose_to_sim(spawn[:, :7], env_ids)
-            robot.write_root_velocity_to_sim(default_root[:, 7:], env_ids)
-            robot.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
+            robot.write_root_pose_to_sim_index(root_pose=spawn[:, :7], env_ids=env_ids)
+            robot.write_root_velocity_to_sim_index(root_velocity=default_root[:, 7:], env_ids=env_ids)
+            robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
+            robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
 
             self._ctrls[i].reset(env_ids)
 
@@ -453,12 +435,11 @@ class FormationEnv(DirectMARLEnv):
     def _init_camera_env0(self):
         """Point the viewport camera at the formation centroid of env 0."""
         import numpy as np
-        from isaacsim.core.utils.viewports import set_camera_view
 
         origin = self.scene.env_origins[0].cpu().numpy()
         centroid = origin + np.array([0.0, 0.0, self.cfg.target_height], dtype=np.float32)
         eye = centroid + np.array([6.0, -6.0, 4.0], dtype=np.float32)
-        set_camera_view(eye=eye, target=centroid)
+        self.sim.set_camera_view(eye=eye.tolist(), target=centroid.tolist())
 
     def _set_debug_vis_impl(self, debug_vis: bool):
         if not debug_vis:

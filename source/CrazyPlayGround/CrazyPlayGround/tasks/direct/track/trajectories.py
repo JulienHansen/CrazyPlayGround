@@ -128,7 +128,7 @@ def apply_traj_transform(
     Args:
         pos:      [N, steps, 3]  — raw trajectory positions
         scale:    [N, 3]         — per-env scale in x, y, z
-        rot_quat: [N, 4]         — per-env rotation quaternion (w, x, y, z)
+        rot_quat: [N, 4]         — per-env rotation quaternion (x, y, z, w)
         offset:   [N, 3]         — per-env world-frame origin
 
     Returns:

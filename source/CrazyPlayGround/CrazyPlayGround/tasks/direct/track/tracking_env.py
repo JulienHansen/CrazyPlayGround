@@ -5,26 +5,29 @@
 
 """Trajectory-tracking environments for the Crazyflie drone.
 
-Three control modes are provided via sub-configs:
-  - PosTrackingEnvCfg  action_space=3  (position delta)
-  - VelTrackingEnvCfg  action_space=3  (velocity setpoint)
-  - AttTrackingEnvCfg  action_space=4  (roll, pitch, yaw_rate, thrust)
+Four control modes are provided via sub-configs:
+  - PosTrackingEnvCfg   action_space=3  (position delta)
+  - VelTrackingEnvCfg   action_space=3  (velocity setpoint)
+  - AttTrackingEnvCfg   action_space=4  (roll, pitch, yaw_rate, thrust)
+  - RateTrackingEnvCfg  action_space=4  (roll, pitch, yaw body rates, thrust)
 
 Observation, identical across all modes, with F = future_traj_steps and A = action_space:
-  [obs_input_hist x (rpos_1..F, lin_vel_b, ang_vel_b, quat), action_input_hist x action(A)]
+  [obs_input_hist x (rpos_1..F, lin_vel_b, ang_vel_b, rot_mat), action_input_hist x action(A)]
   rpos_1..F  (3 each)  — relative position to future waypoints in body frame
   lin_vel_b  (3)       — body-frame linear velocity
   ang_vel_b  (3)       — body-frame angular velocity
-  quat       (4)       — orientation [w, x, y, z]
-The defaults (F=4, obs_input_hist=1, action_input_hist=0) give 22-D. Observation steps and actions are
+  rot_mat    (9)       — body-to-world rotation matrix, row-major
+The defaults (F=4, obs_input_hist=1, action_input_hist=0) give 27-D. Observation steps and actions are
 stacked oldest first; after a reset the observation window holds copies of the first step.
 
 Commands: the policy output is clamped to [-1, 1] (the commanded action) and pushed into a
 history buffer. The controller gets the command sent ``delay_steps`` policy steps ago, drawn per
 episode in [action_latency_steps, max(action_latency_steps, action_latency_max_steps)]. The
 action history in the observation and the action-rate penalty use the commanded actions. At reset
-the history is filled with the hover command: zeros for Pos/Vel, and for Att a thrust channel of
-(hover - min) / (max - min) thrust, so delayed steps mean hover, not free fall.
+the history is filled with the hover command: zeros for Pos/Vel, for Att a thrust channel of
+(hover - min) / (max - min) thrust, and for Rate zero rates and a thrust channel of
+2 (hover - min) / (max - min) - 1 (Rate maps thrust from [-1, 1], as Rate-Hovering), so delayed
+steps mean hover, not free fall.
 
 Observation noise (``add_noise=True``): each observation step becomes
 ``true + noise_std * state + bias``, with ``state`` an AR(1) process of unit variance and
@@ -38,6 +41,10 @@ top of the controller's thrust.
 Actuation randomisation: per episode, the thrust and moment that reach the body are the
 controller's output times random factors; the cascade PID still assumes nominal motors, so the
 policy has to absorb the mismatch.
+
+Motor lag: the spin-up and spin-down time constants of the firmware motor chain are drawn per
+episode, independently, from ``motor_tau_range`` and ``motor_tau_down_range``, in every mode
+(``motor_tau_down_range=None``: spin-down = spin-up, as Vel/Rate-Hovering).
 
 Clock: the trajectory follows ``episode_step``, the policy steps since the env's last reset, not
 ``episode_length_buf``, which the first reset randomises to spread the time-outs. Every episode,
@@ -66,20 +73,18 @@ import pathlib as _pathlib
 import gymnasium as gym
 import torch
 
-import isaaclab.sim as sim_utils
-from isaaclab.assets import Articulation, ArticulationCfg
 from isaaclab.envs import DirectRLEnv, DirectRLEnvCfg
 from isaaclab.envs.ui import BaseEnvWindow
-from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
-from isaaclab.terrains import TerrainImporterCfg
+from isaaclab_isaacsim.physics import PhysxCfg
+from isaaclab_isaacsim.sim.spawners.materials import PhysxRigidBodyMaterialCfg
 from isaaclab.utils import configclass
-from isaaclab.utils.math import subtract_frame_transforms, quat_from_euler_xyz
-from isaaclab_assets import CRAZYFLIE_CFG  # isort: skip
+from isaaclab.utils.math import matrix_from_quat, quat_from_euler_xyz, subtract_frame_transforms
 from CrazyPlayGround.controllers import CascadePIDController, load_config, resolve_max_thrust_scale
 
 from .. import env_core
 from ..crazyflie_events import CrazyflieEventCfg
+from ..crazyflie_scene import CrazyflieSceneCfg
 from .trajectories import TRAJECTORIES, apply_traj_transform, interp_waypoints, resample_by_arc_length
 
 _DEFAULT_DRONE_CONFIG = str(
@@ -103,16 +108,17 @@ class TrackingEnvCfg(DirectRLEnvCfg):
     episode_length_s: float = 10.0
     decimation: int = 5
 
-    observation_space: int = 22  # recomputed in TrackingEnv.__init__
+    observation_space: int = 27  # recomputed in TrackingEnv.__init__
     state_space: int = 0
     debug_vis: bool = True
 
     ui_window_class_type = TrackingEnvWindow
 
     sim: SimulationCfg = SimulationCfg(
+        physics=PhysxCfg(),  # pinned: the 2.3.2 engine, not Newton
         dt=1 / 500,
         render_interval=decimation,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
+        physics_material=PhysxRigidBodyMaterialCfg(
             friction_combine_mode="multiply",
             restitution_combine_mode="multiply",
             static_friction=1.0,
@@ -120,25 +126,7 @@ class TrackingEnvCfg(DirectRLEnvCfg):
             restitution=0.0,
         ),
     )
-    terrain: TerrainImporterCfg = TerrainImporterCfg(
-        prim_path="/World/ground",
-        terrain_type="plane",
-        collision_group=-1,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
-            friction_combine_mode="multiply",
-            restitution_combine_mode="multiply",
-            static_friction=1.0,
-            dynamic_friction=1.0,
-            restitution=0.0,
-        ),
-        debug_vis=False,
-    )
-
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(
-        num_envs=4096, env_spacing=10.0, replicate_physics=True, clone_in_fabric=True
-    )
-
-    robot: ArticulationCfg = CRAZYFLIE_CFG.replace(prim_path="/World/envs/env_.*/Robot")
+    scene: CrazyflieSceneCfg = CrazyflieSceneCfg(num_envs=4096, env_spacing=10.0)
 
     trajectory_type: str = "lemniscate"
     future_traj_steps: int = 4          # lookahead waypoints in observation
@@ -188,6 +176,10 @@ class TrackingEnvCfg(DirectRLEnvCfg):
     # scale x the controller output (battery sag, worn props, build differences).
     thrust_scale_range: tuple[float, float] = (1.0, 1.0)
     torque_scale_range: tuple[float, float] = (1.0, 1.0)
+    # motor time constants [s], drawn uniformly per episode: spin-up, spin-down (None: = spin-up),
+    # fitted on real flights; old default (0.090, 0.134), None
+    motor_tau_range: tuple[float, float] = (0.025, 0.05)
+    motor_tau_down_range: tuple[float, float] | None = (0.08, 0.12)
 
     drone_config_path: str = _DEFAULT_DRONE_CONFIG
     # startup event: PhysX body mass = drone.mass of this yaml (see crazyflie_events.py)
@@ -214,6 +206,14 @@ class AttTrackingEnvCfg(TrackingEnvCfg):
     min_thrust_scale: float = 0.5
     max_thrust_scale: float | None = None  # fraction of hover thrust; None = drone.max_thrust / (m·g), the firmware cap (1.5387)
 
+@configclass
+class RateTrackingEnvCfg(TrackingEnvCfg):
+    action_space: int = 4
+    control_mode: str = "body_rate"
+    max_body_rate: float = math.pi   # rad/s (~180 deg/s) per axis
+    min_thrust_scale: float = 0.5    # fraction of hover thrust
+    max_thrust_scale: float | None = None  # fraction of hover thrust; None = drone.max_thrust / (m·g), the firmware cap (1.5387)
+
 def check_cfg(cfg: TrackingEnvCfg):
     """Reject knob values that can't work. Called by the env constructor, after Hydra overrides."""
     env_core.check_tracking(cfg)
@@ -226,7 +226,7 @@ class TrackingEnv(DirectRLEnv):
         # Hydra applies CLI overrides after the cfg is built, so validate and size the
         # spaces here; a wrong size makes skrl silently reshape [N, D] into [N*x, D/x].
         check_cfg(cfg)
-        obs_step_dim = 3 * cfg.future_traj_steps + 10  # one observation step (22-D with F=4)
+        obs_step_dim = 3 * cfg.future_traj_steps + 15  # one observation step (27-D with F=4)
         cfg.observation_space = obs_step_dim * cfg.obs_input_hist + cfg.action_space * cfg.action_input_hist
         super().__init__(cfg, render_mode, **kwargs)
         n, dev = self.num_envs, self.device
@@ -247,9 +247,7 @@ class TrackingEnv(DirectRLEnv):
 
         self._hover_thrust = drone_cfg.physics.mass * 9.81
 
-        if self.cfg.control_mode == "attitude":
-            self._att_ref      = torch.zeros(self.num_envs, 3, device=self.device)
-            self._yaw_rate_ref = torch.zeros(self.num_envs, 1, device=self.device)
+        if self.cfg.control_mode in ("attitude", "body_rate"):
             self._thrust_pwm   = torch.zeros(self.num_envs, 1, device=self.device)
             self._max_thrust_scale = resolve_max_thrust_scale(
                 self.cfg.max_thrust_scale, drone_cfg.physics.mass, drone_cfg.physics.max_thrust
@@ -257,11 +255,20 @@ class TrackingEnv(DirectRLEnv):
             self._min_thrust = self.cfg.min_thrust_scale * self._hover_thrust
             self._max_thrust = self._max_thrust_scale * self._hover_thrust
 
-        # command that holds the drone in place, used to fill the command history at reset:
-        # zero position delta / velocity, and for Att zero attitude and yaw rate with hover thrust
+        if self.cfg.control_mode == "attitude":
+            self._att_ref      = torch.zeros(self.num_envs, 3, device=self.device)
+            self._yaw_rate_ref = torch.zeros(self.num_envs, 1, device=self.device)
+
+        if self.cfg.control_mode == "body_rate":
+            self._rate_ref = torch.zeros(self.num_envs, 3, device=self.device)  # body frame, rad/s
+
+        # hover command, filling the command history at reset: all zeros, except the thrust channel
+        # of Att/Rate, set to hover thrust
         self._hover_cmd = torch.zeros(action_dim, device=dev)
         if self.cfg.control_mode == "attitude":
             self._hover_cmd[3] = (self._hover_thrust - self._min_thrust) / (self._max_thrust - self._min_thrust)
+        elif self.cfg.control_mode == "body_rate":  # inverse of T = T_min + (a + 1) / 2 * (T_max - T_min)
+            self._hover_cmd[3] = 2.0 * (self._hover_thrust - self._min_thrust) / (self._max_thrust - self._min_thrust) - 1.0
 
         if self.cfg.control_mode == "position":
             self._target_pos = torch.zeros(self.num_envs, 3, device=self.device)
@@ -271,8 +278,8 @@ class TrackingEnv(DirectRLEnv):
 
         self._traj_speed = torch.ones(self.num_envs, device=self.device)     # linear speed, m/s
         self._traj_scale = torch.ones(self.num_envs, 3, device=self.device)  # [N, 3]
-        self._traj_rot   = torch.zeros(self.num_envs, 4, device=self.device) # quaternion wxyz
-        self._traj_rot[:, 0] = 1.0  # identity
+        no_yaw = torch.zeros(self.num_envs, device=self.device)
+        self._traj_rot   = quat_from_euler_xyz(no_yaw, no_yaw, no_yaw)       # [N, 4] identity
         self._traj_c     = torch.zeros(self.num_envs, device=self.device)    # lemniscate c
         self._traj_t0    = torch.zeros(self.num_envs, device=self.device)    # phase offset
         # one lap per env, resampled into equal segments at each reset (_build_traj_waypoints)
@@ -327,18 +334,8 @@ class TrackingEnv(DirectRLEnv):
         self.set_debug_vis(self.cfg.debug_vis)
 
     def _setup_scene(self):
-        self._robot = Articulation(self.cfg.robot)
-        self.scene.articulations["robot"] = self._robot
-
-        self.cfg.terrain.num_envs = self.scene.cfg.num_envs
-        self.cfg.terrain.env_spacing = self.scene.cfg.env_spacing
-        self._terrain = self.cfg.terrain.class_type(self.cfg.terrain)
-        self.scene.clone_environments(copy_from_source=False)
-        if self.device == "cpu":
-            self.scene.filter_collisions(global_prim_paths=[self.cfg.terrain.prim_path])
-
-        light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
-        light_cfg.func("/World/Light", light_cfg)
+        self._robot = self.scene["robot"]
+        self._terrain = self.scene.terrain
 
     def _compute_traj(self, steps: int, env_ids: torch.Tensor, step_size: float) -> torch.Tensor:
         """Compute `steps` consecutive waypoints for the given environments.
@@ -412,7 +409,8 @@ class TrackingEnv(DirectRLEnv):
         else:
             self._traj_speed[env_ids] = 0.5 * sum(self.cfg.traj_speed_range)
             self._traj_scale[env_ids, :] = torch.tensor([2.0, 2.0, 1.0], device=dev)
-            self._traj_rot[env_ids] = torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev)
+            no_yaw = torch.zeros(N, device=dev)
+            self._traj_rot[env_ids] = quat_from_euler_xyz(no_yaw, no_yaw, no_yaw)
             self._traj_c[env_ids] = 0.0
             self._traj_t0[env_ids] = 0.0
 
@@ -432,7 +430,7 @@ class TrackingEnv(DirectRLEnv):
 
         if mode == "position":
             self._target_pos = (
-                self._robot.data.root_pos_w
+                self._robot.data.root_pos_w.torch
                 + self._actions[:, :3] * self.cfg.max_position_delta
             )
 
@@ -449,20 +447,25 @@ class TrackingEnv(DirectRLEnv):
             thrust_ref_n = env_core.thrust_from_action_unit(self._actions[:, 3], self._min_thrust, self._max_thrust)
             self._thrust_pwm = (thrust_ref_n / self._ctrl.thrust_cmd_scale).unsqueeze(-1)
 
+        elif mode == "body_rate":
+            self._rate_ref = self._actions[:, :3] * self.cfg.max_body_rate
+            thrust_ref_n = env_core.thrust_from_action_sym(self._actions[:, 3], self._min_thrust, self._max_thrust)
+            self._thrust_pwm = (thrust_ref_n / self._ctrl.thrust_cmd_scale).unsqueeze(-1)
+
     def _apply_action(self):
         """The controller's thrust and moment, scaled by the episode's actuation effectiveness,
         plus the wind, for this physics step.
 
         The controller output goes into Isaac Lab's permanent wrench composer
-        (set_external_force_and_torque); the extras go into the instantaneous composer, which
+        (set_forces_and_torques_index); the extras go into the instantaneous composer, which
         Isaac Lab adds to it and clears after each physics step.
         """
         root_state = torch.cat(
             [
-                self._robot.data.root_pos_w,
-                self._robot.data.root_quat_w,
-                self._robot.data.root_lin_vel_w,
-                self._robot.data.root_ang_vel_b,
+                self._robot.data.root_pos_w.torch,
+                self._robot.data.root_quat_w.torch,
+                self._robot.data.root_lin_vel_w.torch,
+                self._robot.data.root_ang_vel_b.torch,
             ],
             dim=-1,
         )
@@ -492,20 +495,30 @@ class TrackingEnv(DirectRLEnv):
                 command_level="attitude",
                 body_rates_in_body_frame=True,
             )
+        elif mode == "body_rate":
+            thrust, moment = self._ctrl(
+                root_state,
+                target_body_rates=self._rate_ref,
+                thrust_cmd=self._thrust_pwm,
+                command_level="body_rate",
+                body_rates_in_body_frame=True,
+            )
 
         self._thrust[:, 0, 2] = thrust.squeeze(-1)
         self._moment[:, 0, :] = moment
-        self._robot.set_external_force_and_torque(self._thrust, self._moment, body_ids=self._body_id)
+        self._robot.permanent_wrench_composer.set_forces_and_torques_index(
+            self._thrust, self._moment, body_ids=self._body_id
+        )
 
         composer = self._robot.instantaneous_wrench_composer
         if self.randomize_actuation:
             # the thrust T is already applied and the composers add up, so adding
             # (scale - 1) x T makes the body feel scale x T in total (body frame, like T)
             force, torque = env_core.actuation_extra(self._thrust, self._moment, self.thrust_scale, self.torque_scale)
-            composer.add_forces_and_torques(forces=force, torques=torque, body_ids=self._body_id)
+            composer.add_forces_and_torques_index(forces=force, torques=torque, body_ids=self._body_id)
         if self.cfg.wind_force_range[1] > 0.0:
             # with is_global=True, Isaac Lab rotates the world-frame force into the body frame
-            composer.add_forces_and_torques(
+            composer.add_forces_and_torques_index(
                 forces=self.wind_force_world.unsqueeze(1), body_ids=self._body_id, is_global=True
             )
 
@@ -532,8 +545,8 @@ class TrackingEnv(DirectRLEnv):
         rpos_list = []
         for i in range(self.cfg.future_traj_steps):
             rpos_b, _ = subtract_frame_transforms(
-                self._robot.data.root_pos_w,
-                self._robot.data.root_quat_w,
+                self._robot.data.root_pos_w.torch,
+                self._robot.data.root_quat_w.torch,
                 waypoints_w[:, i, :],
             )
             rpos_list.append(rpos_b)
@@ -541,9 +554,9 @@ class TrackingEnv(DirectRLEnv):
         true_step = torch.cat(
             rpos_list
             + [
-                self._robot.data.root_lin_vel_b,  # (3)
-                self._robot.data.root_ang_vel_b,  # (3)
-                self._robot.data.root_quat_w,     # (4)
+                self._robot.data.root_lin_vel_b.torch,  # (3)
+                self._robot.data.root_ang_vel_b.torch,  # (3)
+                matrix_from_quat(self._robot.data.root_quat_w.torch).reshape(self.num_envs, 9),  # (9)
             ],
             dim=-1,
         )
@@ -557,9 +570,9 @@ class TrackingEnv(DirectRLEnv):
         return {"policy": torch.cat([self.obs_window.flatten(1), act_hist.flatten(1)], dim=-1)}
 
     def _get_rewards(self) -> torch.Tensor:
-        current_wp = self._current_ref_w(self._robot._ALL_INDICES)  # [N, 3]
+        current_wp = self._current_ref_w(torch.arange(self.num_envs, device=self.device))  # [N, 3]
 
-        distance = torch.linalg.norm(current_wp - self._robot.data.root_pos_w, dim=1)
+        distance = torch.linalg.norm(current_wp - self._robot.data.root_pos_w.torch, dim=1)
         r_pos = self._distance_reward(distance)
 
         # tracking metrics (#56): same reference as reward and termination; logged in _reset_idx
@@ -572,9 +585,9 @@ class TrackingEnv(DirectRLEnv):
             origin = self._terrain.env_origins
             self.extras["data_record"] = {
                 "step": self.episode_step.clone(),                     # (N,) step t, slot t - 1
-                "pos": self._robot.data.root_pos_w - origin,           # (N, 3) relative to the env origin, m
+                "pos": self._robot.data.root_pos_w.torch - origin,           # (N, 3) relative to the env origin, m
                 "ref": current_wp - origin,                            # (N, 3) the scored reference, m
-                "vel_w": self._robot.data.root_lin_vel_w.clone(),      # (N, 3) m/s
+                "vel_w": self._robot.data.root_lin_vel_w.torch.clone(),      # (N, 3) m/s
                 "action_cmd": self.cmd_history[:, -1].clone(),         # (N, A) commanded, in [-1, 1]
                 "action_sent": self._actions.clone(),                  # (N, A) what the controller got
                 # this episode's DR draws, constant until the env's next reset
@@ -584,8 +597,8 @@ class TrackingEnv(DirectRLEnv):
                 "torque_scale": self.torque_scale.clone(),             # (N,)
             }
 
-        lin_vel_sq = torch.sum(torch.square(self._robot.data.root_lin_vel_b), dim=1)
-        ang_vel_sq = torch.sum(torch.square(self._robot.data.root_ang_vel_b), dim=1)
+        lin_vel_sq = torch.sum(torch.square(self._robot.data.root_lin_vel_b.torch), dim=1)
+        ang_vel_sq = torch.sum(torch.square(self._robot.data.root_ang_vel_b.torch), dim=1)
         # on the *commanded* actions: the delayed ones the controller gets would credit each change d steps late
         action_rate_sq = env_core.command_rate_sq(self.cmd_history)
 
@@ -615,10 +628,10 @@ class TrackingEnv(DirectRLEnv):
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self.max_episode_length - 1
 
-        current_wp = self._current_ref_w(self._robot._ALL_INDICES)
-        tracking_error = torch.linalg.norm(current_wp - self._robot.data.root_pos_w, dim=1)
+        current_wp = self._current_ref_w(torch.arange(self.num_envs, device=self.device))
+        tracking_error = torch.linalg.norm(current_wp - self._robot.data.root_pos_w.torch, dim=1)
 
-        too_low       = self._robot.data.root_pos_w[:, 2] < 0.1
+        too_low       = self._robot.data.root_pos_w.torch[:, 2] < 0.1
         too_far       = tracking_error > self.cfg.reset_thres
         died = torch.logical_or(too_low, too_far)
 
@@ -626,7 +639,7 @@ class TrackingEnv(DirectRLEnv):
 
     def _reset_idx(self, env_ids: torch.Tensor | None):
         if env_ids is None or len(env_ids) == self.num_envs:
-            env_ids = self._robot._ALL_INDICES
+            env_ids = torch.arange(self.num_envs, device=self.device)
 
         extras: dict = {}
         for key in self._episode_sums.keys():
@@ -662,9 +675,9 @@ class TrackingEnv(DirectRLEnv):
             steps=1, env_ids=env_ids, step_size=0.0
         )[:, 0, :]  # [N, 3]
 
-        joint_pos = self._robot.data.default_joint_pos[env_ids]
-        joint_vel = self._robot.data.default_joint_vel[env_ids]
-        default_root_state = self._robot.data.default_root_state[env_ids].clone()
+        joint_pos = self._robot.data.default_joint_pos.torch[env_ids]
+        joint_vel = self._robot.data.default_joint_vel.torch[env_ids]
+        default_root_state = torch.cat([self._robot.data.default_root_pose.torch, self._robot.data.default_root_vel.torch], dim=-1)[env_ids].clone()
         default_root_state[:, :3] = traj_start
 
         spawn = default_root_state.clone()
@@ -673,16 +686,20 @@ class TrackingEnv(DirectRLEnv):
         spawn[:, 2]  += torch.zeros_like(spawn[:, 2]).uniform_(-z, z)
         spawn[:, 2]   = spawn[:, 2].clamp(min=0.2)
 
-        self._robot.write_root_pose_to_sim(spawn[:, :7], env_ids)
-        self._robot.write_root_velocity_to_sim(default_root_state[:, 7:], env_ids)
-        self._robot.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
+        self._robot.write_root_pose_to_sim_index(root_pose=spawn[:, :7], env_ids=env_ids)
+        self._robot.write_root_velocity_to_sim_index(root_velocity=default_root_state[:, 7:], env_ids=env_ids)
+        self._robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
+        self._robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
 
         self._ctrl.reset(env_ids)
 
-        # sim-to-real knobs: clear the command history (hover command, not zeros, in Att mode),
-        # draw this episode's latency, noise offset, wind and actuation scales, and flag the
+        # sim-to-real knobs: clear the command history (hover command, not zeros, in Att/Rate mode),
+        # draw this episode's motor tau, latency, noise offset, wind and actuation scales, and flag the
         # observation window for a refill
         n, dev = len(env_ids), self.device
+        tau_up = env_core.draw_uniform(n, self.cfg.motor_tau_range, dev)
+        tau_down = env_core.draw_uniform(n, self.cfg.motor_tau_down_range, dev) if self.cfg.motor_tau_down_range else None
+        self._ctrl.set_motor_tau(tau_up, env_ids, tau_down=tau_down)
         self.cmd_history[env_ids] = self._hover_cmd
         # the order of the draws is part of a seeded run
         self.delay_steps[env_ids] = env_core.draw_delay(n, self.delay_min_steps, self.delay_max_steps, dev)
@@ -744,12 +761,11 @@ class TrackingEnv(DirectRLEnv):
     def _init_camera_env0(self):
         """Point the default perspective camera at env 0's trajectory centre."""
         import numpy as np
-        from isaacsim.core.utils.viewports import set_camera_view
 
         origin = self._terrain.env_origins[0].cpu().numpy()
         traj_c = origin + np.array(self.cfg.traj_origin, dtype=np.float32)
         eye    = traj_c + np.array([6.0, -6.0, 5.0], dtype=np.float32)
-        set_camera_view(eye=eye, target=traj_c)
+        self.sim.set_camera_view(eye=eye.tolist(), target=traj_c.tolist())
 
     def _set_debug_vis_impl(self, debug_vis: bool):
         if not debug_vis:

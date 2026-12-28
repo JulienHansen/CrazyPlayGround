@@ -1,4 +1,5 @@
 import os
+import sys
 import math
 import time
 import threading
@@ -16,6 +17,11 @@ from cflib.crazyflie.log import LogConfig
 from skrl.models.torch import Model, GaussianMixin
 from skrl.agents.torch.ppo import PPO, PPO_CFG
 from skrl.resources.preprocessors.torch import RunningStandardScaler
+
+# the single-drone `common` package; appended so it cannot shadow installed modules
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                             "single_drone_exec"))
+from common.utils import quat_to_rotmat_flat  # noqa: E402
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 logging.basicConfig(format="{asctime} [{levelname}] [{name}] {message}",
@@ -92,14 +98,14 @@ def quat_inv(q, eps=1e-9):
 def build_observation(step: int, pos: torch.Tensor, vel_w: torch.Tensor,
                       quat: torch.Tensor, ang_vel_b: torch.Tensor,
                       origin: torch.Tensor) -> torch.Tensor:
-    """22-D obs: rpos_1..4 (12) | lin_vel_b (3) | ang_vel_b (3) | quat (4)."""
+    """27-D obs: rpos_1..4 (12) | lin_vel_b (3) | ang_vel_b (3) | rot_mat (9, row-major); quat is wxyz."""
     waypoints_w = compute_waypoints_world(step, origin)
     rpos_list = []
     for i in range(FUTURE_STEPS):
         rpos_b = quat_apply(quat_inv(quat), waypoints_w[i] - pos)
         rpos_list.append(rpos_b)
     lin_vel_b = quat_apply(quat_inv(quat), vel_w)
-    return torch.cat(rpos_list + [lin_vel_b, ang_vel_b, quat], dim=-1)
+    return torch.cat(rpos_list + [lin_vel_b, ang_vel_b, quat_to_rotmat_flat(quat)], dim=-1)
 
 
 # ── Model definition ───────────────────────────────────────────────────────────
@@ -364,7 +370,7 @@ class CrazyflieController:
 # ── Agent loading / main ───────────────────────────────────────────────────────
 
 def load_agent(checkpoint_path: str, device: torch.device) -> PPO:
-    obs_space = 22
+    obs_space = 27
     act_space = 3
     policy = Policy(observation_space=obs_space, action_space=act_space, device=device)
     models  = {"policy": policy}

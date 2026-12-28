@@ -62,6 +62,7 @@ parser.add_argument(
 )
 # Append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
+parser.add_argument("--headless", action="store_true", help="Ignored: Isaac Lab 3 runs headless unless --viz kit.")
 # Parse the arguments
 args_cli = parser.parse_args()
 
@@ -245,9 +246,8 @@ def _update_follow_camera(env, offset: tuple = (-3.0, 0.0, 0.8)) -> None:
 
     import numpy as np
 
-    pos  = env._robot.data.root_pos_w[0].cpu().numpy().astype(float)
-    quat = env._robot.data.root_quat_w[0].cpu().numpy().astype(float)  # [w,x,y,z]
-    qw, qx, qy, qz = quat
+    pos  = env._robot.data.root_pos_w.torch[0].cpu().numpy().astype(float)
+    qx, qy, qz, qw = env._robot.data.root_quat_w.torch[0].cpu().numpy().astype(float)
 
     # Extract yaw only — camera orbits horizontally around the drone
     yaw = np.arctan2(2.0*(qw*qz + qx*qy), 1.0 - 2.0*(qy*qy + qz*qz))

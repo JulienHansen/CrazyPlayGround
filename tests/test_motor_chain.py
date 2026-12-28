@@ -207,7 +207,7 @@ def controller(n=1):
 
 def root_state(ang_vel_b):
     n = ang_vel_b.shape[0]
-    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(n, 4)
+    quat = torch.tensor([[0.0, 0.0, 0.0, 1.0]]).expand(n, 4)
     return torch.cat([torch.zeros(n, 3), quat, torch.zeros(n, 3), ang_vel_b], dim=-1)
 
 

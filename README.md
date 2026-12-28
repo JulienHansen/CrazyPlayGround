@@ -18,11 +18,10 @@ A collection of Crazyflie reinforcement learning environments built on [Isaac La
 
 ### 1. Install Isaac Lab
 
-Install [Isaac Lab 2.3.2](https://isaac-sim.github.io/IsaacLab/main/source/setup/installation/index.html) (Isaac Sim 4.5+).
+Install [Isaac Lab 3.1.0](https://isaac-sim.github.io/IsaacLab/main/source/setup/installation/index.html) (Isaac Sim 6, Python 3.12). Isaac Lab 2.3.2 is on the `legacy/isaaclab-2.3` branch.
 
-**NVIDIA driver:** requires driver **535 or newer** (Linux). This is a floor, not a target — install whatever the latest driver is for your GPU rather than pinning to 535. Known-working reference: driver `580.159.03`.
+**NVIDIA driver:** requires driver **595.58 or newer** (Linux), the Isaac Lab 3 minimum. This is a floor, not a target: install the latest driver for your GPU.
 
-⚠️ The 535 minimum comes from Isaac Sim 4.5's own requirements and may be raised by future Isaac Lab/Isaac Sim releases — always check the [Isaac Lab installation page](https://isaac-sim.github.io/IsaacLab/main/source/setup/installation/index.html) for the current minimum before assuming 535 is still sufficient.
 
 ### 2. Install CrazyPlayGround
 
@@ -60,11 +59,11 @@ If you're actively editing code (configs, scripts, source) and don't want to reb
 docker run --gpus all -it --rm -v $(pwd):/workspace/crazyplayground crazyplayground
 ```
 
-Once inside the container, use the following command to verify and train (inside the container the `--headless` is mandatory):
+Once inside the container, use the following command to verify and train (runs are headless unless `--viz kit` is passed):
 
 ```bash
-/workspace/isaaclab/isaaclab.sh -p scripts/list_envs.py
-/workspace/isaaclab/isaaclab.sh -p scripts/skrl/train.py --task=Vel-Hovering --num_envs=4096 --headless
+/opt/isaaclab-venv/bin/python scripts/list_envs.py
+/opt/isaaclab-venv/bin/python scripts/skrl/train.py --task=Vel-Hovering --num_envs=4096
 ```
 
 ## Documentation
@@ -73,5 +72,5 @@ Full documentation (environments, controller architecture, configuration, real-d
 
 ## Remarks
 
-> **Note:** this repo assumes WXYZ (scalar-first) quaternions throughout, matching IsaacLab 2.3.2. See [docs/isaaclab-3-quaternion-migration.md](docs/isaaclab-3-quaternion-migration.md) before upgrading past IsaacLab 3.0.
+> **Note:** quaternions are XYZW (scalar-last), as in Isaac Lab 3, and policies see the orientation as a rotation matrix. The deploy scripts keep cflib's WXYZ. Isaac Lab 2.3.2 results live on the `legacy/isaaclab-2.3` branch.
 

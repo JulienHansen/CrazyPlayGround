@@ -47,22 +47,20 @@ import pathlib as _pathlib
 import gymnasium as gym
 import torch
 
-import isaaclab.sim as sim_utils
-from isaaclab.assets import Articulation, ArticulationCfg
 from isaaclab.envs import DirectRLEnv, DirectRLEnvCfg
 from isaaclab.envs.ui import BaseEnvWindow
 from isaaclab.markers import VisualizationMarkers
-from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
-from isaaclab.terrains import TerrainImporterCfg
+from isaaclab_isaacsim.physics import PhysxCfg
+from isaaclab_isaacsim.sim.spawners.materials import PhysxRigidBodyMaterialCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.math import matrix_from_quat, subtract_frame_transforms
-from isaaclab_assets import CRAZYFLIE_CFG  # isort: skip
 from isaaclab.markers import CUBOID_MARKER_CFG  # isort: skip
 from CrazyPlayGround.controllers import CascadePIDController, load_config, resolve_max_thrust_scale
 
 from .. import env_core
 from ..crazyflie_events import CrazyflieEventCfg
+from ..crazyflie_scene import CrazyflieSceneCfg
 from .step_response import step_response
 
 _DEFAULT_DRONE_CONFIG = str(
@@ -112,9 +110,10 @@ class HoveringEnvCfg(DirectRLEnvCfg):
     events: CrazyflieEventCfg = CrazyflieEventCfg()
 
     sim: SimulationCfg = SimulationCfg(
+        physics=PhysxCfg(),  # pinned: the 2.3.2 engine, not Newton
         dt=1 / 500,
         render_interval=decimation,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
+        physics_material=PhysxRigidBodyMaterialCfg(
             friction_combine_mode="multiply",
             restitution_combine_mode="multiply",
             static_friction=1.0,
@@ -122,25 +121,8 @@ class HoveringEnvCfg(DirectRLEnvCfg):
             restitution=0.0,
         ),
     )
-    terrain = TerrainImporterCfg(
-        prim_path="/World/ground",
-        terrain_type="plane",
-        collision_group=-1,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
-            friction_combine_mode="multiply",
-            restitution_combine_mode="multiply",
-            static_friction=1.0,
-            dynamic_friction=1.0,
-            restitution=0.0,
-        ),
-        debug_vis=False,
-    )
+    scene: CrazyflieSceneCfg = CrazyflieSceneCfg(num_envs=4096, env_spacing=2.5)
 
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(
-        num_envs=4096, env_spacing=2.5, replicate_physics=True, clone_in_fabric=True
-    )
-
-    robot: ArticulationCfg = CRAZYFLIE_CFG.replace(prim_path="/World/envs/env_.*/Robot")
     lin_vel_reward_scale = -0.1
     ang_vel_reward_scale = -0.05
     distance_to_goal_reward_scale = 20.0
@@ -307,7 +289,7 @@ class HoveringEnv(DirectRLEnv):
         self._hold_ids = torch.zeros(0, dtype=torch.long, device=dev)
         # exact weight from the simulated masses (all links), so the hold cancels gravity exactly
         gravity = torch.tensor(self.sim.cfg.gravity).norm().item()
-        self._hold_force = self._robot.root_physx_view.get_masses().sum(dim=1).to(dev) * gravity  # [N], N
+        self._hold_force = self._robot.data.body_mass.torch.sum(dim=1).to(dev) * gravity  # [N], N
 
         # sim-to-real randomisation, redrawn at every reset (see _reset_idx)
         self.true_state = torch.zeros(n, frame_dim, device=dev)  # clean frame, before the DR noise and bias
@@ -323,18 +305,8 @@ class HoveringEnv(DirectRLEnv):
         self.set_debug_vis(self.cfg.debug_vis)
 
     def _setup_scene(self):
-        self._robot = Articulation(self.cfg.robot)
-        self.scene.articulations["robot"] = self._robot
-
-        self.cfg.terrain.num_envs = self.scene.cfg.num_envs
-        self.cfg.terrain.env_spacing = self.scene.cfg.env_spacing
-        self._terrain = self.cfg.terrain.class_type(self.cfg.terrain)
-        self.scene.clone_environments(copy_from_source=False)
-        if self.device == "cpu":
-            self.scene.filter_collisions(global_prim_paths=[self.cfg.terrain.prim_path])
-
-        light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
-        light_cfg.func("/World/Light", light_cfg)
+        self._robot = self.scene["robot"]
+        self._terrain = self.scene.terrain
 
     def _pre_physics_step(self, actions: torch.Tensor):
         """Record the command; the controller gets the one sent ``delay_steps`` ago,
@@ -350,7 +322,7 @@ class HoveringEnv(DirectRLEnv):
 
         mode = self.cfg.control_mode
         if mode == "position":
-            self._target_pos = self._robot.data.root_pos_w + self._actions * self.cfg.max_position_delta
+            self._target_pos = self._robot.data.root_pos_w.torch + self._actions * self.cfg.max_position_delta
         elif mode == "velocity":
             self._ref_vel = self._actions * self.cfg.max_velocity
         elif mode == "attitude":
@@ -368,15 +340,15 @@ class HoveringEnv(DirectRLEnv):
     def _apply_action(self):
         """Controller thrust and moment x actuation scale, plus wind; held envs get exactly m*g.
 
-        Controller output: permanent composer (set_external_force_and_torque); extras:
+        Controller output: permanent composer (set_forces_and_torques_index); extras:
         instantaneous composer, added by Isaac Lab and cleared after each physics step.
         """
         root_state = torch.cat(
             [
-                self._robot.data.root_pos_w,      # [N, 3]
-                self._robot.data.root_quat_w,      # [N, 4]  (w, x, y, z)
-                self._robot.data.root_lin_vel_w,   # [N, 3]  world frame
-                self._robot.data.root_ang_vel_b,   # [N, 3]  body frame
+                self._robot.data.root_pos_w.torch,      # [N, 3]
+                self._robot.data.root_quat_w.torch,      # [N, 4]  (x, y, z, w)
+                self._robot.data.root_lin_vel_w.torch,   # [N, 3]  world frame
+                self._robot.data.root_ang_vel_b.torch,   # [N, 3]  body frame
             ],
             dim=-1,
         )
@@ -401,7 +373,9 @@ class HoveringEnv(DirectRLEnv):
             self._thrust[self._hold_ids, 0, 2] = self._hold_force[self._hold_ids]
             self._moment[self._hold_ids] = 0.0
             self._ctrl.reset(self._hold_ids)
-        self._robot.set_external_force_and_torque(self._thrust, self._moment, body_ids=self._body_id)
+        self._robot.permanent_wrench_composer.set_forces_and_torques_index(
+            self._thrust, self._moment, body_ids=self._body_id
+        )
 
         composer = self._robot.instantaneous_wrench_composer
         # the hold must stay an exact m*g: no scaling and no wind on held envs (all False without latency)
@@ -412,10 +386,10 @@ class HoveringEnv(DirectRLEnv):
             force, torque = env_core.actuation_extra(
                 self._thrust, self._moment, self.thrust_scale, self.torque_scale, active
             )
-            composer.add_forces_and_torques(forces=force, torques=torque, body_ids=self._body_id)
+            composer.add_forces_and_torques_index(forces=force, torques=torque, body_ids=self._body_id)
         if self.cfg.wind_force_range[1] > 0.0:
             # with is_global=True, Isaac Lab rotates the world-frame force into the body frame
-            composer.add_forces_and_torques(
+            composer.add_forces_and_torques_index(
                 forces=active * self.wind_force_world.unsqueeze(1), body_ids=self._body_id, is_global=True
             )
 
@@ -423,14 +397,14 @@ class HoveringEnv(DirectRLEnv):
         """6-D or 18-D frame (+ noise) shifted into the K-frame window, then the M last commands appended.
         Just-reset envs get K copies of their first frame (done here: step() resets before observing)."""
         desired_pos_b, _ = subtract_frame_transforms(
-            self._robot.data.root_pos_w,
-            self._robot.data.root_quat_w,
+            self._robot.data.root_pos_w.torch,
+            self._robot.data.root_quat_w.torch,
             self._desired_pos_w,
         )
-        frame = [self._robot.data.root_lin_vel_b, desired_pos_b]
+        frame = [self._robot.data.root_lin_vel_b.torch, desired_pos_b]
         if self.cfg.obs_attitude:
-            rot_mat = matrix_from_quat(self._robot.data.root_quat_w).reshape(self.num_envs, 9)
-            frame += [rot_mat, self._robot.data.root_ang_vel_b]
+            rot_mat = matrix_from_quat(self._robot.data.root_quat_w.torch).reshape(self.num_envs, 9)
+            frame += [rot_mat, self._robot.data.root_ang_vel_b.torch]
         self.true_state = torch.cat(frame, dim=-1)
         obs = self.true_state
 
@@ -444,9 +418,9 @@ class HoveringEnv(DirectRLEnv):
         return {"policy": torch.cat([self.obs_window.flatten(1), act_hist.flatten(1)], dim=-1)}
 
     def _get_rewards(self) -> torch.Tensor:
-        lin_vel = torch.sum(torch.square(self._robot.data.root_lin_vel_b), dim=1)
-        ang_vel = torch.sum(torch.square(self._robot.data.root_ang_vel_b), dim=1)
-        distance_to_goal = torch.linalg.norm(self._desired_pos_w - self._robot.data.root_pos_w, dim=1)
+        lin_vel = torch.sum(torch.square(self._robot.data.root_lin_vel_b.torch), dim=1)
+        ang_vel = torch.sum(torch.square(self._robot.data.root_ang_vel_b.torch), dim=1)
+        distance_to_goal = torch.linalg.norm(self._desired_pos_w - self._robot.data.root_pos_w.torch, dim=1)
         distance_to_goal_mapped = self._distance_reward(distance_to_goal)
         # on the *commanded* actions: the delayed ones the controller gets would credit each change d steps late;
         # 0 at the episode's first step, whose previous slot is the -10 fill, not a command
@@ -466,7 +440,7 @@ class HoveringEnv(DirectRLEnv):
         for key, value in rewards.items():
             self._episode_sums[key] += value
         # held steps stay in the trajectory and the effort: the metrics include the latency dead time
-        self._traj_pos_w[self._env_idx, self._traj_rollout_idx] = self._robot.data.root_pos_w
+        self._traj_pos_w[self._env_idx, self._traj_rollout_idx] = self._robot.data.root_pos_w.torch
         self._traj_rollout_idx += 1
         self._effort_sum += torch.sum(torch.square(self.cmd_history[:, -1]), dim=1)
         return reward
@@ -493,15 +467,15 @@ class HoveringEnv(DirectRLEnv):
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self.max_episode_length - 1
-        died = torch.logical_or(self._robot.data.root_pos_w[:, 2] < 0.1, self._robot.data.root_pos_w[:, 2] > 2.0)
+        died = torch.logical_or(self._robot.data.root_pos_w.torch[:, 2] < 0.1, self._robot.data.root_pos_w.torch[:, 2] > 2.0)
         return died, time_out
 
     def _reset_idx(self, env_ids: torch.Tensor | None):
         if env_ids is None or len(env_ids) == self.num_envs:
-            env_ids = self._robot._ALL_INDICES
+            env_ids = torch.arange(self.num_envs, device=self.device)
 
         final_distance_to_goal = torch.linalg.norm(
-            self._desired_pos_w[env_ids] - self._robot.data.root_pos_w[env_ids], dim=1
+            self._desired_pos_w[env_ids] - self._robot.data.root_pos_w.torch[env_ids], dim=1
         ).mean()
         extras = dict()
         for key in self._episode_sums.keys():
@@ -531,19 +505,20 @@ class HoveringEnv(DirectRLEnv):
         self._desired_pos_w[env_ids, :2] = torch.zeros_like(self._desired_pos_w[env_ids, :2]).uniform_(-1, 1)
         self._desired_pos_w[env_ids, :2] += self._terrain.env_origins[env_ids, :2]
         self._desired_pos_w[env_ids, 2] = torch.zeros_like(self._desired_pos_w[env_ids, 2]).uniform_(0.5, 1.5)
-        joint_pos = self._robot.data.default_joint_pos[env_ids]
-        joint_vel = self._robot.data.default_joint_vel[env_ids]
-        default_root_state = self._robot.data.default_root_state[env_ids]
+        joint_pos = self._robot.data.default_joint_pos.torch[env_ids]
+        joint_vel = self._robot.data.default_joint_vel.torch[env_ids]
+        default_root_state = torch.cat([self._robot.data.default_root_pose.torch, self._robot.data.default_root_vel.torch], dim=-1)[env_ids]
         default_root_state[:, :3] += self._terrain.env_origins[env_ids]
         spawn = default_root_state.clone()
         spawn[:, :2] += torch.rand_like(spawn[:, :2]).uniform_(-1, 1)
         spawn[:, 2] += torch.rand_like(spawn[:, 2]).uniform_(0.2, 1.5)
-        self._robot.write_root_pose_to_sim(spawn[:, :7], env_ids)
+        self._robot.write_root_pose_to_sim_index(root_pose=spawn[:, :7], env_ids=env_ids)
         self._spawn_pos_w[env_ids] = spawn[:, :3]
         self._traj_rollout_idx[env_ids] = 0
         self._effort_sum[env_ids] = 0.0
-        self._robot.write_root_velocity_to_sim(default_root_state[:, 7:], env_ids)
-        self._robot.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
+        self._robot.write_root_velocity_to_sim_index(root_velocity=default_root_state[:, 7:], env_ids=env_ids)
+        self._robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
+        self._robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
 
         self._ctrl.reset(env_ids)
         n, dev = len(env_ids), self.device
