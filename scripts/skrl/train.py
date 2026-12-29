@@ -8,6 +8,10 @@ Script to train RL agent with skrl.
 
 Visit the skrl documentation (https://skrl.readthedocs.io) to see the examples structured in
 a more user-friendly way.
+
+When training ends, the final policy is exported to ONNX as ``<run>/exported/policy.onnx``
+(``export.py``), the file ``execution/`` flies. Convert an older run with
+``scripts/skrl/export.py <run>/checkpoints/agent_<step>.pt``.
 """
 
 """Launch Isaac Sim Simulator first."""
@@ -230,6 +234,20 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # run training
     runner.run()
+
+    # deployable policy (execution/ flies it), from the final agent; a failed export must not fail the run
+    policy_path = os.path.join(log_dir, "exported", "policy.onnx")
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from export import agent_checkpoint, export, read_agent_yaml
+
+        source = {"algorithm": f"skrl.{algorithm.upper()}", "skrl_version": skrl.__version__,
+                  "run": os.path.basename(log_dir), "timesteps": int(agent_cfg["trainer"]["timesteps"])}
+        agent_yaml = read_agent_yaml(os.path.join(log_dir, "checkpoints", "agent.pt"))
+        export(policy_path, agent_checkpoint(runner.agent), agent_yaml, source)
+        print(f"[INFO] Exported the policy to {policy_path}")
+    except Exception as e:
+        print(f"[WARN] policy export failed ({e}); run scripts/skrl/export.py on the last checkpoints/agent_*.pt")
 
     # close the simulator
     env.close()

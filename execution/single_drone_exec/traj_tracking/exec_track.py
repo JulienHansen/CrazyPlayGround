@@ -12,14 +12,9 @@ import logging
 from typing import List, Optional
 
 import torch
-import torch.nn as nn
 
 import cflib.crtp
 from cflib.crazyflie import Crazyflie
-
-from skrl.models.torch import Model, GaussianMixin
-from skrl.agents.torch.ppo import PPO, PPO_CFG
-from skrl.resources.preprocessors.torch import RunningStandardScaler
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.flight_recorder import CrazyflieStateBase
@@ -28,7 +23,8 @@ from common.tracking import (CONTROL_DT, OBS_FIELDS, OBS_STEP_DIM, TRAJ_ORIGIN, 
 from common.tracking import GOTO_MIN_DURATION_S, GOTO_SPEED, REF_FENCE_MARGIN, TRAJ_SCALE  # noqa: F401 (for tests)
 from common.trajectories import TRAJECTORIES  # noqa: F401 (for tests)
 from common.utils import (ARENA_FENCE, add_run_args, check_env_contract, emergency_land, fly_back_and_land,
-                          land_once, nonnegative_int, positive_int, read_env_cfg, resolve_obs_hist, wait_until)
+                          land_once, load_policy, nonnegative_int, positive_int, read_env_cfg, resolve_obs_hist,
+                          wait_until)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 logging.basicConfig(format="{asctime} [{levelname}] {message}",
@@ -281,32 +277,6 @@ def make_command(mode: str, env_cfg: dict, hover_thrust_pct: float = HOVER_THRUS
     raise ValueError(f"unknown control mode {mode!r}; known: {sorted(COMMANDS)}")
 
 
-# ── Model definition ───────────────────────────────────────────────────────────
-
-class Policy(GaussianMixin, Model):
-    """As the track skrl_ppo_cfg.yaml network."""
-
-    def __init__(self, observation_space, action_space, device,
-                 clip_actions=False, clip_log_std=True,
-                 min_log_std=-20.0, max_log_std=2.0, initial_log_std=0.0):
-        Model.__init__(self, observation_space=observation_space, action_space=action_space, device=device)
-        GaussianMixin.__init__(self, clip_actions=clip_actions, clip_log_std=clip_log_std,
-                               min_log_std=min_log_std, max_log_std=max_log_std)
-        self.net_container = nn.Sequential(
-            nn.Linear(self.num_observations, 256), nn.ELU(),
-            nn.Linear(256, 128), nn.ELU(),
-            nn.Linear(128, 64), nn.ELU(),
-        )
-        self.policy_layer = nn.Linear(64, self.num_actions)
-        self.value_layer  = nn.Linear(64, 1)
-        self.log_std_parameter = nn.Parameter(torch.ones(self.num_actions) * initial_log_std)
-
-    def compute(self, inputs, role):
-        x = self.net_container(inputs["observations"])
-        mean = self.policy_layer(x) if role == "policy" else self.value_layer(x)
-        return mean, {"log_std": self.log_std_parameter}
-
-
 # ── Crazyflie controller ───────────────────────────────────────────────────────
 
 def tilt_deg(quat_wxyz: torch.Tensor) -> float:
@@ -319,7 +289,7 @@ def tilt_deg(quat_wxyz: torch.Tensor) -> float:
 class CrazyflieController(CrazyflieStateBase):
     """Runs a TrackingEnv policy. takeoff_height in m (default: the lap's z); duration in s (0: until Ctrl-C)."""
 
-    def __init__(self, uri: str, agent: PPO, command: Command, run_args=None, reference: Optional[Reference] = None,
+    def __init__(self, uri: str, policy, command: Command, run_args=None, reference: Optional[Reference] = None,
                  obs_input_hist: int = 1, action_input_hist: int = 0, takeoff_height: Optional[float] = None,
                  duration: float = 0.0, metadata=None):
         super().__init__(device)
@@ -329,7 +299,7 @@ class CrazyflieController(CrazyflieStateBase):
             raise ValueError(error)
         self.uri   = uri
         self.cf    = Crazyflie()
-        self.agent = agent
+        self.policy = policy  # common.utils.load_policy: policy(obs (1, D)) -> (1, A), reset()
         self.command = command
         self.k, self.m = obs_input_hist, action_input_hist
         self.takeoff_height = float(TRAJ_ORIGIN[2]) if takeoff_height is None else float(takeoff_height)
@@ -422,6 +392,7 @@ class CrazyflieController(CrazyflieStateBase):
         act_hist = torch.tensor([command.hover_action()] * self.m, dtype=torch.float32,
                                 device=device).reshape(self.m, command.act_dim)
         high_rate_steps = high_err_steps = 0
+        self.policy.reset()
         nn_start_time = time.time()
         deadline = time.perf_counter()
         step = 0
@@ -478,8 +449,7 @@ class CrazyflieController(CrazyflieStateBase):
 
             t_infer = time.perf_counter()
             with torch.no_grad():
-                _, outputs = self.agent.act(policy_input.unsqueeze(0), None, timestep=0, timesteps=1)
-                action = outputs["mean_actions"].squeeze(0)
+                action = self.policy(policy_input.unsqueeze(0)).squeeze(0)
                 action = action.clamp(-1.0, 1.0)
             if self.m:
                 act_hist = torch.cat([act_hist[1:], action[None]])
@@ -525,23 +495,6 @@ class CrazyflieController(CrazyflieStateBase):
 
 # ── Agent loading / main ───────────────────────────────────────────────────────
 
-def load_agent(checkpoint_path: Optional[str], device: torch.device, obs_space: int, act_space: int) -> PPO:
-    policy = Policy(observation_space=obs_space, action_space=act_space, device=device)
-    models  = {"policy": policy}
-    cfg     = PPO_CFG(
-        observation_preprocessor=RunningStandardScaler,
-        observation_preprocessor_kwargs={"size": obs_space, "device": device},
-    )
-    agent   = PPO(models=models, memory=None, cfg=cfg,
-                  observation_space=obs_space, action_space=act_space, device=device)
-    assert checkpoint_path and os.path.exists(checkpoint_path), \
-        "No valid checkpoint provided."
-    agent.load(checkpoint_path)
-    agent.enable_training_mode(False)
-    logger.info(f"Loaded checkpoint from {checkpoint_path}")
-    return agent
-
-
 def _sha256(path: str) -> str:
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
@@ -581,7 +534,8 @@ def main():
         description="Trajectory tracking with a TrackingEnv policy of any control mode (Pos/Vel/Att/Rate-Tracking)"
     )
     parser.add_argument("--checkpoint", type=str, required=True,
-                        help="Path to the trained model checkpoint")
+                        help="Exported ONNX policy, <run>/exported/policy.onnx (train.py writes it; convert an "
+                             "older run with scripts/skrl/export.py or scripts/orcax/export.py)")
     parser.add_argument("--uri", type=str, default="radio://0/40/2M/E7E7E7E7E8",
                         help="Crazyflie radio URI")
     parser.add_argument("--control-mode", choices=sorted(COMMANDS), default=None,
@@ -616,10 +570,11 @@ def main():
         parser.error(str(e))
     reference = reference_from_args(args, env_cfg, parser, device)
 
-    agent = load_agent(args.checkpoint, device, OBS_STEP_DIM * k + command.act_dim * m, command.act_dim)
-    controller = CrazyflieController(uri=args.uri, agent=agent, command=command, run_args=args, reference=reference,
+    policy = load_policy(args.checkpoint, OBS_STEP_DIM * k + command.act_dim * m, command.act_dim)
+    metadata = dict(run_metadata(args, k, m, env_cfg), policy_source=policy.source)
+    controller = CrazyflieController(uri=args.uri, policy=policy, command=command, run_args=args, reference=reference,
                                      obs_input_hist=k, action_input_hist=m, takeoff_height=args.takeoff_height,
-                                     duration=args.duration, metadata=run_metadata(args, k, m, env_cfg))
+                                     duration=args.duration, metadata=metadata)
 
     try:
         controller.start()

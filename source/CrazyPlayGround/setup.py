@@ -24,8 +24,10 @@ INSTALL_REQUIRES = [
 ]
 
 EXTRAS_REQUIRE = {
-    "rl":["skrl>=2.1.0", "rsl-rl-lib>=5.2.0", "stable-baselines3>=2.8.0", "rl-games>=1.6.1", "wandb>=0.26.1", "pyarrow>=14.0"],
-    "deploy":["cflib>=0.1.32", "pyarrow>=14.0", "skrl>=2.1.0", "matplotlib"],
+    "rl":["skrl>=2.1.0", "rsl-rl-lib>=5.2.0", "stable-baselines3>=2.8.0", "rl-games>=1.6.1", "wandb>=0.26.1", "pyarrow>=14.0",
+          "onnx>=1.17", "onnxscript>=0.2"],  # policy export to ONNX (scripts/export/onnx_policy.py)
+    # skrl: only multi_drones_exec/ still loads skrl checkpoints; single_drone_exec/ flies ONNX
+    "deploy":["cflib>=0.1.32", "pyarrow>=14.0", "skrl>=2.1.0", "matplotlib", "onnxruntime>=1.20"],
     "teleop":["pygame>=2.6"],
     "docs":["mkdocs-material>=9.5"],
 }

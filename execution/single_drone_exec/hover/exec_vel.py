@@ -9,7 +9,6 @@ import logging
 from typing import Optional
 
 import torch
-import torch.nn as nn
 
 import cflib.crtp
 from cflib.crazyflie import Crazyflie
@@ -18,14 +17,9 @@ from cflib.crazyflie.log import LogConfig
 # Make the `common` package importable; appended so it cannot shadow installed modules.
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.flight_recorder import CrazyflieStateBase
-from common.utils import (emergency_land, land_once, quat_apply, quat_inv, wait_until,
+from common.utils import (load_policy, emergency_land, land_once, quat_apply, quat_inv, wait_until,
                           add_run_args, positive_int, nonnegative_int, resolve_obs_hist,
                           takeoff_unless_landing)
-
-# skrl imports
-from skrl.models.torch import Model, GaussianMixin
-from skrl.agents.torch.ppo import PPO, PPO_CFG
-from skrl.resources.preprocessors.torch import RunningStandardScaler
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 logging.basicConfig(format="{asctime} [{levelname}] {message}",
@@ -55,50 +49,6 @@ EXTRA_FIELDS = ["gyro_x", "gyro_y", "gyro_z", "acc_x", "acc_y", "acc_z", "vbat",
 
 
 # ============================================================
-#                      MODEL DEFINITION
-# ============================================================
-
-
-class Policy(GaussianMixin, Model):
-    def __init__(self, observation_space, action_space, device,
-                 clip_actions=False, clip_log_std=True,
-                 min_log_std=-20.0, max_log_std=2.0,
-                 initial_log_std=0.0):
-
-        Model.__init__(self, observation_space=observation_space, action_space=action_space, device=device)
-        GaussianMixin.__init__(self, clip_actions=clip_actions, clip_log_std=clip_log_std,
-                               min_log_std=min_log_std, max_log_std=max_log_std)
-
-        # === Must match checkpoint architecture ===
-        self.net_container = nn.Sequential(
-            nn.Linear(self.num_observations, 32),
-            nn.ELU(),
-            nn.Linear(32, 32),
-            nn.ELU()
-        )
-
-        # Policy head
-        self.policy_layer = nn.Linear(32, self.num_actions)
-
-        # Value head (SKRL requires it even for policy model)
-        self.value_layer = nn.Linear(32, 1)
-
-        # Shared log std
-        self.log_std_parameter = nn.Parameter(
-            torch.ones(self.num_actions) * initial_log_std
-        )
-
-    def compute(self, inputs, role):
-        x = self.net_container(inputs["observations"])
-
-        if role == "policy":
-            mean = self.policy_layer(x)
-        else:  # value function
-            mean = self.value_layer(x)
-
-        return mean, {"log_std": self.log_std_parameter}
-
-# ============================================================
 #                    CRAZYFLIE CONTROLLER
 # ============================================================
 
@@ -109,13 +59,13 @@ class CrazyflieController(CrazyflieStateBase):
     controller="pid", send_position_setpoint to fly the firmware position PID instead.
     Sim equivalent: vel_hovering.py (command_level="velocity", max_velocity=1.0 m/s).
     """
-    def __init__(self, uri: str, agent, run_args, initial_target=None,
+    def __init__(self, uri: str, policy, run_args, initial_target=None,
                  obs_input_hist: int = 1, action_input_hist: int = 0,
                  controller: str = "rl", duration: float = 0.0, metadata=None):
         super().__init__(device)
         self.uri = uri
         self.cf = Crazyflie(rw_cache='./cache')
-        self.agent = agent
+        self.policy = policy  # common.utils.load_policy: policy(obs (1, D)) -> (1, A), reset()
         self.initial_target = initial_target
         self.k, self.m = obs_input_hist, action_input_hist  # see resolve_obs_hist
         self.controller = controller
@@ -200,6 +150,8 @@ class CrazyflieController(CrazyflieStateBase):
 
         Must match vel_hovering.py: action in [-1, 1] scaled by max_velocity=1.0 m/s.
         """
+        if self.policy is not None:
+            self.policy.reset()  # a recurrent policy starts each flight from a zero state
         INTERVAL = 0.01  # 100 Hz — matches sim (dt=1/500, decimation=5)
         SPIN_MARGIN = 0.002  # sleep to 2 ms before each deadline, busy-wait the rest (see wait_until)
         MAX_VEL = 1.0    # m/s — must match vel_hovering.py QuadcopterEnvCfg.max_velocity
@@ -274,8 +226,7 @@ class CrazyflieController(CrazyflieStateBase):
                 policy_input = torch.cat([window.flatten(), act_hist.flatten()])
 
                 with torch.no_grad():
-                    _, outputs = self.agent.act(policy_input.unsqueeze(0), None, timestep=0, timesteps=1)
-                    action = outputs["mean_actions"].squeeze(0)  # deterministic mean
+                    action = self.policy(policy_input.unsqueeze(0)).squeeze(0)  # deterministic mean
                     action = action.clamp(-1.0, 1.0)
                 if self.m:  # cat([act_hist[1:], a]) would grow an empty (M=0) history to one row
                     act_hist = torch.cat([act_hist[1:], action[None]])
@@ -352,29 +303,7 @@ def retrieve_and_create_observation(current_vel, current_pos, current_quat) -> O
 #                    MODEL LOADING / MAIN
 # ============================================================
 
-def load_agent(checkpoint_path: Optional[str], device: torch.device, obs_space: int = 6) -> PPO:
-    act_space = 3
-
-    policy = Policy(observation_space=obs_space, action_space=act_space, device=device)
-    models = {"policy": policy}
-
-    cfg = PPO_CFG(
-        observation_preprocessor=RunningStandardScaler,
-        observation_preprocessor_kwargs={"size": obs_space, "device": device},
-    )
-    agent = PPO(models=models, memory=None, cfg=cfg,
-                observation_space=obs_space, action_space=act_space, device=device)
-
-    assert checkpoint_path and os.path.exists(checkpoint_path), "No valid checkpoint provided. Please give a path for weights."
-
-    agent.load(checkpoint_path)
-    agent.enable_training_mode(False)
-    logger.info(f"Loaded checkpoint from {checkpoint_path}")
-
-    return agent
-
-
-def run_metadata(args, k: Optional[int], m: Optional[int]) -> dict:
+def run_metadata(args, k: Optional[int], m: Optional[int], policy=None) -> dict:
     """What flew, stored in the recording's Parquet footer so a flight file names its own controller."""
     meta = {"uri": args.uri, "argv": " ".join(sys.argv), "target": str(args.target),
             "duration_s": str(args.duration), "imu_units": "gyro deg/s, acc g"}
@@ -382,6 +311,8 @@ def run_metadata(args, k: Optional[int], m: Optional[int]) -> dict:
         with open(args.checkpoint, "rb") as f:
             meta["checkpoint_sha256"] = hashlib.sha256(f.read()).hexdigest()
         meta.update(checkpoint=os.path.abspath(args.checkpoint), obs_input_hist=str(k), action_input_hist=str(m))
+    if policy is not None:
+        meta["policy_source"] = policy.source
     try:
         meta["git_commit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=os.path.dirname(os.path.abspath(__file__)),
                                             capture_output=True, text=True, check=True).stdout.strip()
@@ -399,13 +330,15 @@ def main():
     parser.add_argument("--duration", type=float, default=0.0,
                         help="Seconds of controlled flight before landing; 0 flies until Ctrl-C.")
     parser.add_argument("--checkpoint", type=str, default=None,
-                        help="Path to the policy checkpoint; required with --controller rl (the default)")
+                        help="Exported ONNX policy, <run>/exported/policy.onnx (train.py writes it; convert "
+                             "an older run with scripts/skrl/export.py); "
+                             "required with --controller rl, the default")
     parser.add_argument("--uri", type=str, default="radio://0/80/2M/E7E7E7E7E8", help="URI of the Crazyflie")
     parser.add_argument("--target", type=float, nargs=3, default=None,
                         help="Initial target [x, y, z] in world frame. If not set, hovers above takeoff pos.")
     parser.add_argument("--obs-input-hist", type=positive_int, default=None,
                         help="Observation frames K the policy was trained with. Read from <name>_params/env.yaml "
-                             "beside an exported <name>.pt, or the run's params/env.yaml; only needed "
+                             "beside an exported <name>.onnx, or the run's params/env.yaml; only needed "
                              "for a checkpoint without either.")
     parser.add_argument("--action-input-hist", type=nonnegative_int, default=None,
                         help="Past commanded actions M the policy was trained with. Same rule as K.")
@@ -421,18 +354,18 @@ def main():
             k, m = resolve_obs_hist(args.checkpoint, args.obs_input_hist, args.action_input_hist)
         except ValueError as e:
             parser.error(str(e))
-        agent = load_agent(args.checkpoint, device, 6 * k + 3 * m)
+        policy = load_policy(args.checkpoint, 6 * k + 3 * m, 3)
     elif args.controller == "pid":
         if args.checkpoint:
             parser.error("--checkpoint is for --controller rl; pid flies the firmware position PID")
-        agent, k, m = None, None, None
+        policy, k, m = None, None, None
     else:
         parser.error(f"unknown controller {args.controller!r}")
 
-    controller = CrazyflieController(uri=args.uri, agent=agent, run_args=args, initial_target=args.target,
+    controller = CrazyflieController(uri=args.uri, policy=policy, run_args=args, initial_target=args.target,
                                      obs_input_hist=k or 1, action_input_hist=m or 0,
                                      controller=args.controller, duration=args.duration,
-                                     metadata=run_metadata(args, k, m))
+                                     metadata=run_metadata(args, k, m, policy))
 
     try:
         controller.start()

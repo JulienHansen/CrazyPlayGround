@@ -11,6 +11,11 @@ counts them summed over the envs, so it is set to ``timesteps * num_envs``.
 
 Needs JAX (with its CUDA plugin) and Orcax, which the package extras do not install: add them to
 the Isaac Lab 3.x environment and put the Orcax checkout on PYTHONPATH.
+
+Fly an Orcax policy: when training ends, the policy is exported to ONNX as
+``<run>/exported/policy.onnx`` (``twin.py``), which ``execution/`` loads with
+``exec_track.py --checkpoint <run>/exported/policy.onnx``. ``checkpoints/*.pkl`` are resume files only;
+convert an older run with ``scripts/orcax/export.py <run>/checkpoints/checkpoint.pkl``.
 """
 
 """Launch Isaac Sim Simulator first."""
@@ -58,6 +63,9 @@ import isaaclab_tasks  # noqa: F401
 from isaaclab_tasks.utils import resolve_task_config
 
 import CrazyPlayGround.tasks  # noqa: F401
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from twin import export  # noqa: E402
 
 
 class RewardScale(gym.Wrapper):
@@ -160,6 +168,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg, agent_cfg: dict):
     )
     print(f"[INFO] Orcax PPO: {steps_per_env} steps per env x {num_envs} envs = {total_env_steps} env steps")
     SequentialTrainer(env=env, agent=agent, cfg=trainer_cfg).train()
+
+    # deployable policy (execution/ flies it); a failed export must not mark the run as failed
+    policy_path = os.path.join(log_root_path, log_dir, "exported", "policy.onnx")
+    try:
+        source = {"algorithm": "orcax.PPO", "orcax_version": getattr(orcax, "__version__", "unknown"),
+                  "run": log_dir, "env_steps": total_env_steps}
+        export(policy_path, agent.policy_params, agent.observation_normalizer_state(), models, source)
+        print(f"[INFO] Exported the policy to {policy_path}")
+    except Exception as e:
+        print(f"[WARN] policy export failed ({e}); run scripts/orcax/export.py on checkpoints/checkpoint.pkl")
 
     if use_wandb:
         import wandb

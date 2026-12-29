@@ -7,7 +7,6 @@ import logging
 from typing import Optional
 
 import torch
-import torch.nn as nn
 
 import cflib.crtp
 from cflib.crazyflie import Crazyflie
@@ -15,12 +14,7 @@ from cflib.crazyflie import Crazyflie
 # Make the `common` package importable; appended so it cannot shadow installed modules.
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.flight_recorder import CrazyflieStateBase
-from common.utils import (emergency_land, land_once, quat_apply, quat_inv, wait_until, add_run_args)
-
-# skrl imports
-from skrl.models.torch import Model, GaussianMixin
-from skrl.agents.torch.ppo import PPO, PPO_CFG
-from skrl.resources.preprocessors.torch import RunningStandardScaler
+from common.utils import (load_policy, emergency_land, land_once, quat_apply, quat_inv, wait_until, add_run_args)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 logging.basicConfig(format="{asctime} [{levelname}] {message}",
@@ -35,35 +29,6 @@ POS_STALE_TIMEOUT_S    = 0.5   # max seconds without a position callback before 
 POS_VARIANCE_THRESHOLD = 0.5   # kalman position variance [m²] above which tracking is unreliable
 
 # ============================================================
-#                      MODEL DEFINITION
-# ============================================================
-
-
-class Policy(GaussianMixin, Model):
-    def __init__(self, observation_space, action_space, device,
-                 clip_actions=False, clip_log_std=True,
-                 min_log_std=-20.0, max_log_std=2.0,
-                 initial_log_std=0.0):
-        Model.__init__(self, observation_space=observation_space, action_space=action_space, device=device)
-        GaussianMixin.__init__(self, clip_actions=clip_actions, clip_log_std=clip_log_std,
-                               min_log_std=min_log_std, max_log_std=max_log_std)
-        self.net_container = nn.Sequential(
-            nn.Linear(self.num_observations, 32), nn.ELU(),
-            nn.Linear(32, 32), nn.ELU()
-        )
-        self.policy_layer = nn.Linear(32, self.num_actions)
-        self.value_layer = nn.Linear(32, 1)
-        self.log_std_parameter = nn.Parameter(torch.ones(self.num_actions) * initial_log_std)
-
-    def compute(self, inputs, role):
-        x = self.net_container(inputs["observations"])
-        if role == "policy":
-            mean = self.policy_layer(x)
-        else:
-            mean = self.value_layer(x)
-        return mean, {"log_std": self.log_std_parameter}
-
-# ============================================================
 #                    CRAZYFLIE CONTROLLER
 # ============================================================
 
@@ -73,11 +38,11 @@ class CrazyflieController(CrazyflieStateBase):
     Uses send_position_setpoint to command position in world frame.
     Sim equivalent: pos_hovering.py (command_level="position", action clamp ±0.1 displacement).
     """
-    def __init__(self, uri: str, agent: PPO, run_args, initial_target=None):
+    def __init__(self, uri: str, policy, run_args, initial_target=None):
         super().__init__(device)
         self.uri = uri
         self.cf = Crazyflie(rw_cache='./cache')
-        self.agent = agent
+        self.policy = policy  # common.utils.load_policy: policy(obs (1, D)) -> (1, A), reset()
         self.initial_target = initial_target
 
         self.make_recorder(run_args,
@@ -124,6 +89,8 @@ class CrazyflieController(CrazyflieStateBase):
         added to current position each step. The CF firmware's position controller
         (pos → vel → att → rate → mixer) handles tracking.
         """
+        if self.policy is not None:
+            self.policy.reset()  # a recurrent policy starts each flight from a zero state
         INTERVAL = 0.01  # 100 Hz — matches sim (dt=1/500, decimation=5)
         SPIN_MARGIN = 0.002  # sleep to 2 ms before each deadline, busy-wait the rest (see wait_until)
         MAX_DISPLACEMENT = 0.1  # m — must match pos_hovering.py clamp(-0.1, 0.1)
@@ -179,8 +146,7 @@ class CrazyflieController(CrazyflieStateBase):
                 continue
 
             with torch.no_grad():
-                _, outputs = self.agent.act(obs.unsqueeze(0), None, timestep=0, timesteps=1)
-                action = outputs["mean_actions"].squeeze(0)  # deterministic mean
+                action = self.policy(obs.unsqueeze(0)).squeeze(0)  # deterministic mean
                 action = action.clamp(-1.0, 1.0)
 
             # Position displacement: scale action by MAX_DISPLACEMENT
@@ -248,41 +214,20 @@ def retrieve_and_create_observation(current_vel, current_pos, current_quat) -> O
 #                    MODEL LOADING / MAIN
 # ============================================================
 
-def load_agent(checkpoint_path: Optional[str], device: torch.device) -> PPO:
-    obs_space = 6
-    act_space = 3
-
-    policy = Policy(observation_space=obs_space, action_space=act_space, device=device)
-    models = {"policy": policy}
-
-    cfg = PPO_CFG(
-        observation_preprocessor=RunningStandardScaler,
-        observation_preprocessor_kwargs={"size": obs_space, "device": device},
-    )
-    agent = PPO(models=models, memory=None, cfg=cfg,
-                observation_space=obs_space, action_space=act_space, device=device)
-
-    assert checkpoint_path and os.path.exists(checkpoint_path), "No valid checkpoint provided. Please give a path for weights."
-
-    agent.load(checkpoint_path)
-    agent.enable_training_mode(False)
-    logger.info(f"Loaded checkpoint from {checkpoint_path}")
-
-    return agent
-
-
 def main():
     parser = argparse.ArgumentParser(description="Run a trained position RL agent on a Crazyflie drone.")
-    parser.add_argument("--checkpoint", type=str, default=None, help="Path to the model checkpoint")
+    parser.add_argument("--checkpoint", type=str, default=None,
+                        help="Exported ONNX policy, <run>/exported/policy.onnx (train.py writes it; convert "
+                             "an older run with scripts/skrl/export.py)")
     parser.add_argument("--uri", type=str, default="radio://0/80/2M/E7E7E7E7E8", help="URI of the Crazyflie")
     parser.add_argument("--target", type=float, nargs=3, default=None,
                         help="Initial target [x, y, z] in world frame. If not set, hovers above takeoff pos.")
     add_run_args(parser)
     args = parser.parse_args()
 
-    agent = load_agent(args.checkpoint, device)
+    policy = load_policy(args.checkpoint, 6, 3)
 
-    controller = CrazyflieController(uri=args.uri, agent=agent, run_args=args, initial_target=args.target)
+    controller = CrazyflieController(uri=args.uri, policy=policy, run_args=args, initial_target=args.target)
 
     try:
         controller.start()

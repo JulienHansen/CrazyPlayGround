@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 
 
@@ -355,6 +356,86 @@ def resolve_obs_hist(checkpoint_path: Optional[str], flag_k: Optional[int],
             raise ValueError(f"{name} {flag} disagrees with the training run's env.yaml ({value})")
     logger.info(f"K={trained[0]}, M={trained[1]} from the training run's env.yaml")
     return trained
+
+
+class OnnxPolicy:
+    """An exported ONNX policy (``scripts/export/onnx_policy.py``), run with onnxruntime on the CPU.
+
+    Calling it maps ``(B, obs_dim)`` raw observations to ``(B, act_dim)`` deterministic actions; the
+    normaliser is inside the file. A recurrent policy keeps its state between calls.
+    """
+
+    def __init__(self, session, source: str, is_recurrent: bool):
+        self.session, self.source, self.is_recurrent = session, source, is_recurrent
+        self._state = None
+        if is_recurrent:
+            shape = next(i.shape for i in session.get_inputs() if i.name == "state_in")
+            self._state_shape = [d if isinstance(d, int) else None for d in shape[1:]]
+            if None in self._state_shape:
+                raise ValueError(f"state_in of shape {shape}: only the batch dimension may be dynamic")
+        self.reset()
+
+    def __call__(self, obs: torch.Tensor) -> torch.Tensor:
+        feed = {"obs": obs.detach().to("cpu", torch.float32).numpy()}
+        if not self.is_recurrent:
+            actions = self.session.run(["actions"], feed)[0]
+        else:
+            if self._state is None or self._state.shape[0] != feed["obs"].shape[0]:
+                self._state = np.zeros([feed["obs"].shape[0]] + self._state_shape, dtype=np.float32)
+            actions, self._state = self.session.run(["actions", "state_out"], dict(feed, state_in=self._state))
+        return torch.from_numpy(actions).to(obs.device)
+
+    def reset(self) -> None:
+        """Zero the recurrent state (no-op for a feed-forward policy)."""
+        self._state = None
+
+
+def load_policy(path: Optional[str], obs_dim: int, act_dim: int) -> OnnxPolicy:
+    """The ONNX policy of ``path``, checked against the widths the script builds and sends.
+
+    Args:
+        path: ``policy.onnx``, as ``scripts/orcax/export.py``, ``scripts/skrl/export.py`` or a
+            ``train.py`` (``<run>/exported/policy.onnx``) writes it.
+        obs_dim: Width of the policy input the script builds (K frames + M past actions).
+        act_dim: Width of the action the script sends.
+
+    Returns:
+        ``policy(obs (B, obs_dim)) -> (B, act_dim)``, with ``reset()`` and ``source``.
+
+    Raises:
+        FileNotFoundError: No file at ``path``.
+        ValueError: Not an ONNX file, or its input or output width differs from the script's.
+    """
+    if not path or not os.path.exists(path):
+        raise FileNotFoundError(f"no policy at {path!r}")
+    if not path.endswith(".onnx"):
+        raise ValueError(f"{path} is not an ONNX policy: export it first with scripts/skrl/export.py (skrl "
+                         f"agent_*.pt) or scripts/orcax/export.py (Orcax checkpoint.pkl)")
+    import onnxruntime as ort
+
+    session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    meta = session.get_modelmeta().custom_metadata_map
+    names_in = {i.name for i in session.get_inputs()}
+    names_out = {o.name for o in session.get_outputs()}
+    is_recurrent = meta.get("is_recurrent", "false") == "true"
+    want_in, want_out = {"obs"} | ({"state_in"} if is_recurrent else set()), {"actions"} | (
+        {"state_out"} if is_recurrent else set())
+    if names_in != want_in or names_out != want_out:
+        raise ValueError(f"{path} has inputs {sorted(names_in)} and outputs {sorted(names_out)}; the deploy "
+                         f"contract is {sorted(want_in)} -> {sorted(want_out)}")
+    if "obs_dim" in meta and (int(meta["obs_dim"]), int(meta.get("act_dim", act_dim))) != (obs_dim, act_dim):
+        raise ValueError(f"{path} maps {meta['obs_dim']} observations to {meta.get('act_dim')} actions; this "
+                         f"script builds {obs_dim} and sends {act_dim}")
+    policy = OnnxPolicy(session, meta.get("source", "onnx"), is_recurrent)
+    try:
+        out = policy(torch.zeros(1, obs_dim))
+    except Exception as e:  # onnxruntime raises its own exception types
+        raise ValueError(f"{path} does not take a {obs_dim}-wide observation: {e}") from e
+    if tuple(out.shape) != (1, act_dim):
+        raise ValueError(f"{path} returns actions of shape {tuple(out.shape)}; this script sends {act_dim}")
+    policy.reset()  # the width check stepped a recurrent policy
+    logger.info(f"Loaded ONNX policy {path} ({policy.source})")
+    return policy
 
 
 def add_run_args(parser) -> None:

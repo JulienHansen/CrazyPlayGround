@@ -19,7 +19,8 @@ and experiment results are centralised in one W&B team, `crazyplayground`.
 | `source/CrazyPlayGround/CrazyPlayGround/controllers/` | Cascaded PID (`cascade_pid.py`, gains in `crazyflie.yaml`) that turns policy setpoints into thrust and moments |
 | `source/CrazyPlayGround/CrazyPlayGround/wandb_tb_patch.py` | Forwards skrl's TensorBoard scalars to W&B; imported by the package |
 | `scripts/<trainer>/train.py`, `play.py` | Isaac Lab entry points; skrl is the trainer the team uses |
-| `execution/` | Deployment on real Crazyflies over radio (cflib); see **Real hardware** |
+| `execution/` | Deployment on real Crazyflies over radio (cflib); see **Real hardware**. `single_drone_exec/` flies only ONNX policies (`common/utils.load_policy`); `multi_drones_exec/` still loads skrl checkpoints |
+| `scripts/export/onnx_policy.py`, `scripts/<trainer>/export.py` | The ONNX deploy contract and each trainer's exporter; `train.py` writes `<run>/exported/policy.onnx` |
 | `sim2real/` | Sim-to-real tools: `system-identification/` (step excitation on the real drone and its Isaac twin, delay/noise estimation, step-response plots) |
 | `sim_eval/` | Offline policy evaluation, laid out like `execution/single_drone_exec/`: `hover/analyze_vel.py` (metrics of recorded flights), `traj_tracking/plot_trajectory_eval.py` (path vs reference and error, from the `.parquet` of `play.py --eval_csv`). Nothing here flies a drone |
 | `experiments/config/sweep/<task>/*.json` | Experiment definitions; see **Running experiments** |
@@ -44,7 +45,7 @@ to the PID: `Pos`, `Vel`, `Att` or `Rate` (e.g. `Vel-Hovering`). List them with
 - **Quaternions are WXYZ** (Isaac Lab 2.x). An upgrade to Isaac Lab 3 (XYZW,
   Python 3.12) is planned; follow `docs/isaaclab-3-quaternion-migration.md`.
 - Install with `pip install -e "source/CrazyPlayGround[rl]"` for training,
-  `[deploy]` for hardware, `[all]` for both.
+  `[deploy]` for hardware (the single-drone scripts need onnxruntime, no training library), `[all]` for both.
 
 ## Commands
 

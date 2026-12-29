@@ -20,6 +20,7 @@ import threading
 import time
 import types
 
+import numpy as np
 import pyarrow.parquet as pq
 import pytest
 import torch
@@ -28,6 +29,7 @@ HERE = os.path.dirname(__file__)
 sys.path.append(os.path.join(HERE, "..", "execution", "single_drone_exec"))
 sys.path.append(os.path.join(HERE, "..", "execution", "single_drone_exec", "hover"))
 sys.path.append(os.path.join(HERE, "..", "sim_eval", "single_drone_exec", "hover"))
+sys.path.append(os.path.join(HERE, "..", "scripts", "export"))
 PKG = os.path.join(HERE, "..", "source", "CrazyPlayGround", "CrazyPlayGround")
 sys.path.append(PKG)
 from analyze_vel import compute_metrics, load_flight  # noqa: E402
@@ -133,6 +135,12 @@ class FakeAgent:
         self.seen.append(obs.reshape(-1).tolist())
         return self.action, {"mean_actions": self.action}
 
+    def __call__(self, obs):  # the common.utils.load_policy interface
+        return self.act(obs)[0]
+
+    def reset(self):
+        self.resets = getattr(self, "resets", 0) + 1
+
 
 def load_script(name, monkeypatch):
     mod = importlib.import_module(name)
@@ -156,7 +164,7 @@ def fly(mod, tmp_path, steps, record=True, log_every=100, controller_kwargs=None
     path = str(tmp_path / "flight.parquet") if record else None
     run_args = argparse.Namespace(record_path=path, record_every=1, log_every=log_every)
     agent = FakeAgent(n_act)
-    controller = mod.CrazyflieController(uri="fake", agent=agent, run_args=run_args,
+    controller = mod.CrazyflieController(uri="fake", policy=agent, run_args=run_args,
                                          initial_target=[0.0, 0.0, 1.0], **(controller_kwargs or {}))
     controller._connected("fake")
     assert cf.loop_done.wait(timeout=30), "control loop did not finish"
@@ -228,7 +236,7 @@ def test_connecting_after_stop_never_takes_off(tmp_path, monkeypatch):
     cf = FakeCf(10)
     mod.Crazyflie = lambda **kwargs: cf
     run_args = argparse.Namespace(record_path=None, record_every=1, log_every=1)
-    controller = mod.CrazyflieController(uri="fake", agent=FakeAgent(3), run_args=run_args,
+    controller = mod.CrazyflieController(uri="fake", policy=FakeAgent(3), run_args=run_args,
                                          initial_target=[0.0, 0.0, 1.0])
     controller.stop()
     controller._connected("fake")
@@ -304,7 +312,7 @@ def test_exec_rate_stop_during_takeoff_lands_and_never_flies_the_policy(tmp_path
     cf = FakeCf(50)
     mod.Crazyflie = lambda **kwargs: cf
     run_args = argparse.Namespace(record_path=None, record_every=1, log_every=1)
-    controller = mod.CrazyflieController(uri="fake", agent=FakeAgent(4), run_args=run_args,
+    controller = mod.CrazyflieController(uri="fake", policy=FakeAgent(4), run_args=run_args,
                                          initial_target=[0.0, 0.0, 1.0])
 
     def sleep_then_stop(duration_s):  # Ctrl+C from the main thread, once the takeoff was sent
@@ -425,7 +433,7 @@ def test_run_metadata_names_the_checkpoint(name, tmp_path, monkeypatch):
 def test_default_quaternion_is_identity(script):
     """Until the first quat packet, the obs must stay finite (exec_rate divides by |q|²)."""
     controller = script.CrazyflieController(
-        uri="fake", agent=FakeAgent(SCRIPTS[script.__name__][0]),
+        uri="fake", policy=FakeAgent(SCRIPTS[script.__name__][0]),
         run_args=argparse.Namespace(record_path=None, record_every=1, log_every=100))
     assert controller.current_quat.tolist() == [1.0, 0.0, 0.0, 0.0]
 
@@ -447,7 +455,7 @@ class _StopBeforeFlight(Exception):
 
 def _run_main(mod, monkeypatch, argv):
     monkeypatch.setattr(sys, "argv", [mod.__name__] + argv)
-    monkeypatch.setattr(mod, "load_agent", lambda *a: (_ for _ in ()).throw(_StopBeforeFlight()))
+    monkeypatch.setattr(mod, "load_policy", lambda *a: (_ for _ in ()).throw(_StopBeforeFlight()))
     mod.main()
 
 
@@ -463,37 +471,43 @@ def test_cli_shared_flags(script, monkeypatch):
 
 # ── Policy input width: K frames + M past actions ────────────────────────────
 
-def _save_checkpoint(mod, path, obs_space, act_space=3):
-    """A checkpoint saved the way training saves one, with a non-trivial observation scaler."""
-    policy = mod.Policy(observation_space=obs_space, action_space=act_space, device="cpu")
-    cfg = mod.PPO_CFG(observation_preprocessor=mod.RunningStandardScaler,
-                      observation_preprocessor_kwargs={"size": obs_space, "device": "cpu"})
-    agent = mod.PPO(models={"policy": policy}, memory=None, cfg=cfg,
-                    observation_space=obs_space, action_space=act_space, device="cpu")
-    agent._observation_preprocessor.running_mean.fill_(0.3)
-    agent.enable_training_mode(False)
-    agent.save(str(path))
-    return agent
+def _save_onnx(path, obs_space, act_space=3, seed=0):
+    """A policy exported the way train.py exports one, with a non-trivial observation normaliser.
 
+    Returns:
+        The torch twin, to compare actions with.
+    """
+    pytest.importorskip("onnxscript")  # the exporter; the loader needs onnxruntime only
+    from onnx_policy import MLPPolicy, write_onnx
 
-def _mean_action(agent, obs):
-    with torch.no_grad():
-        return agent.act(obs, None, timestep=0, timesteps=1)[1]["mean_actions"]
+    rng = np.random.default_rng(seed)
+    widths = [obs_space, 32, 32, act_space]
+    layers = [(rng.normal(0.0, 0.3, (o, i)), rng.normal(0.0, 0.1, o)) for i, o in zip(widths[:-1], widths[1:])]
+    policy = MLPPolicy(np.full(obs_space, 0.3), rng.uniform(0.5, 2.0, obs_space), 5.0, layers, "elu")
+    write_onnx(str(path), policy, obs_space, act_space, {"algorithm": "test"})
+    return policy
 
 
 @pytest.mark.parametrize("name, obs_dim, act_dim", [("exec_vel", 6, 3), ("exec_rate", 18, 4)])
-def test_load_agent_roundtrip_and_wrong_width_fails(name, obs_dim, act_dim, tmp_path, monkeypatch):
+def test_load_policy_roundtrip_and_wrong_width_fails(name, obs_dim, act_dim, tmp_path, monkeypatch):
     mod = load_script(name, monkeypatch)
-    monkeypatch.setattr(mod, "device", torch.device("cpu"))
-    path = tmp_path / "best_agent.pt"
+    path = tmp_path / "policy.onnx"
     width = obs_dim * 8 + act_dim * 1
-    saved = _save_checkpoint(mod, path, obs_space=width, act_space=act_dim)
-    loaded = mod.load_agent(str(path), torch.device("cpu"), width)
+    saved = _save_onnx(path, obs_space=width, act_space=act_dim)
+    loaded = mod.load_policy(str(path), width, act_dim)
     obs = torch.randn(4, width)
-    assert torch.equal(_mean_action(loaded, obs), _mean_action(saved, obs))
-    for wrong in (obs_dim, obs_dim * 8, width + act_dim - 1):
-        with pytest.raises(RuntimeError, match="size mismatch"):
-            mod.load_agent(str(path), torch.device("cpu"), wrong)
+    with torch.no_grad():
+        assert torch.allclose(loaded(obs), saved(obs), atol=1e-5)
+    assert loaded.source == '{"algorithm": "test"}'
+    for wrong in ((obs_dim, act_dim), (obs_dim * 8, act_dim), (width + act_dim - 1, act_dim), (width, act_dim + 1)):
+        with pytest.raises(ValueError, match=f"maps {width} observations to {act_dim} actions"):
+            mod.load_policy(str(path), *wrong)
+    skrl_ckpt = tmp_path / "best_agent.pt"
+    skrl_ckpt.write_bytes(b"weights")
+    with pytest.raises(ValueError, match="export it first with scripts/skrl/export.py"):
+        mod.load_policy(str(skrl_ckpt), width, act_dim)
+    with pytest.raises(FileNotFoundError):
+        mod.load_policy(str(tmp_path / "missing.onnx"), width, act_dim)
 
 
 def _run_dir(tmp_path, name, env_yaml):
@@ -559,13 +573,13 @@ def test_cli_sizes_the_policy_from_env_yaml_and_rejects_a_conflict(name, obs_dim
     ckpt = _run_dir(tmp_path, "run", ENV_YAML.format(k=8, m=1))
     seen = []
     monkeypatch.setattr(sys, "argv", [name, "--checkpoint", ckpt])
-    monkeypatch.setattr(mod, "load_agent", lambda *a: seen.append(a) or (_ for _ in ()).throw(_StopBeforeFlight()))
+    monkeypatch.setattr(mod, "load_policy", lambda *a: seen.append(a) or (_ for _ in ()).throw(_StopBeforeFlight()))
     with pytest.raises(_StopBeforeFlight):
         mod.main()
-    assert seen[0][2] == obs_dim * 8 + act_dim * 1
+    assert seen[0][1:] == (obs_dim * 8 + act_dim * 1, act_dim)
     for bad in (["--obs-input-hist", "4"], ["--obs-input-hist", "0"], ["--action-input-hist", "-1"]):
         monkeypatch.setattr(sys, "argv", [name, "--checkpoint", ckpt] + bad)
-        with pytest.raises(SystemExit):     # before load_agent, so before the radio
+        with pytest.raises(SystemExit):     # before load_policy, so before the radio
             mod.main()
     assert len(seen) == 1
 
@@ -574,13 +588,13 @@ def test_cli_sizes_the_policy_from_env_yaml_and_rejects_a_conflict(name, obs_dim
 def test_cli_pid_needs_no_checkpoint_and_rejects_one(name, monkeypatch):
     mod = load_script(name, monkeypatch)
     seen = []
-    monkeypatch.setattr(mod, "load_agent", lambda *a: pytest.fail("pid must not load a policy"))
+    monkeypatch.setattr(mod, "load_policy", lambda *a: pytest.fail("pid must not load a policy"))
     monkeypatch.setattr(mod, "CrazyflieController",
                         lambda **kw: seen.append(kw) or (_ for _ in ()).throw(_StopBeforeFlight()))
     monkeypatch.setattr(sys, "argv", [name, "--controller", "pid", "--duration", "5", "--target", "0", "0", "1"])
     with pytest.raises(_StopBeforeFlight):
         mod.main()
-    assert (seen[0]["controller"], seen[0]["agent"], seen[0]["duration"]) == ("pid", None, 5.0)
+    assert (seen[0]["controller"], seen[0]["policy"], seen[0]["duration"]) == ("pid", None, 5.0)
     assert "checkpoint" not in seen[0]["metadata"]
     for bad in ([], ["--controller", "pid", "--checkpoint", "x.pt"], ["--duration", "-1"], ["--controller", "lqr"]):
         monkeypatch.setattr(sys, "argv", [name] + bad)

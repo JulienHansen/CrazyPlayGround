@@ -14,7 +14,7 @@ import torch
 from cflib.crazyflie.log import LogConfig
 
 from test_hover_scripts import (ACTION, ENV_YAML, IMU, MOTOR, VBAT, VEL, FakeAgent, FakeCf, _Commands, _export_dir,
-                                _run_dir, _save_checkpoint, _StopBeforeFlight)
+                                _run_dir, _save_onnx, _StopBeforeFlight)
 
 HERE = os.path.dirname(__file__)
 SCRIPT = os.path.join(HERE, "..", "execution", "single_drone_exec", "traj_tracking", "exec_track.py")
@@ -100,7 +100,7 @@ def make(mod, cf, record_path=None, **kwargs):
     mod.Crazyflie = lambda **kw: cf
     run_args = argparse.Namespace(record_path=record_path, record_every=1, log_every=100)
     kwargs.setdefault("command", mod.VelocityCommand(MAX_VEL))
-    kwargs.setdefault("agent", FakeAgent(kwargs["command"].act_dim))
+    kwargs.setdefault("policy", FakeAgent(kwargs["command"].act_dim))
     return mod.CrazyflieController(uri="fake", run_args=run_args, **kwargs)
 
 
@@ -111,8 +111,8 @@ def fly(mod, steps, k=1, m=0, action=None, pos=moving, command=None, **kwargs):
     agent = FakeAgent(command.act_dim)
     if action is not None:
         agent.action = torch.tensor([action])
-    controller = run(make(mod, cf, agent=agent, command=command, obs_input_hist=k, action_input_hist=m, **kwargs))
-    assert len(agent.seen) == steps
+    controller = run(make(mod, cf, policy=agent, command=command, obs_input_hist=k, action_input_hist=m, **kwargs))
+    assert len(agent.seen) == steps and getattr(agent, "resets", 0) == 1, "one reset, before the first policy step"
     return controller, cf, agent
 
 
@@ -158,21 +158,60 @@ def test_history_holds_clamped_actions(monkeypatch):
     assert list(sent[:3]) == pytest.approx([MAX_VEL, -MAX_VEL, 0.3 * MAX_VEL])
 
 
-def test_load_agent_width(tmp_path, monkeypatch):
+def test_load_onnx_policy_width(tmp_path, monkeypatch):
     mod = load_script(monkeypatch)
-    path = tmp_path / "best_agent.pt"
+    path = tmp_path / "policy.onnx"
     width = FRAME * 2 + 3 * 1
-    saved = _save_checkpoint(mod, path, obs_space=width)
-    loaded = mod.load_agent(str(path), torch.device("cpu"), width, 3)
+    saved = _save_onnx(path, obs_space=width)
+    loaded = mod.load_policy(str(path), width, 3)
     obs = torch.randn(4, width)
     with torch.no_grad():
-        act = [ag.act(obs, None, timestep=0, timesteps=1)[1]["mean_actions"] for ag in (loaded, saved)]
-    assert torch.equal(*act)
-    for wrong in (FRAME, FRAME * 2, FRAME * 2 + 3 * 2):
-        with pytest.raises(RuntimeError, match="size mismatch"):
-            mod.load_agent(str(path), torch.device("cpu"), wrong, 3)
-    with pytest.raises(RuntimeError, match="size mismatch"):
-        mod.load_agent(str(path), torch.device("cpu"), width, 4)
+        assert torch.allclose(loaded(obs), saved(obs), atol=1e-5)
+    assert loaded.source == '{"algorithm": "test"}' and not loaded.is_recurrent
+    for wrong in ((FRAME, 3), (FRAME * 2, 3), (FRAME * 2 + 3 * 2, 3), (width, 4)):
+        with pytest.raises(ValueError, match="maps 57 observations to 3 actions"):
+            mod.load_policy(str(path), *wrong)
+    with pytest.raises(ValueError, match="not an ONNX policy"):
+        mod.load_policy(str(_save_pt(tmp_path)), width, 3)
+
+
+def _save_pt(tmp_path):
+    path = tmp_path / "agent_1000.pt"
+    torch.save({"policy": {}}, str(path))
+    return path
+
+
+class _Recurrent(torch.nn.Module):
+    """The recurrent contract: forward(obs, state_in) -> (actions, state_out); here the state counts steps."""
+
+    def __init__(self, obs_dim, act_dim):
+        super().__init__()
+        self.linear = torch.nn.Linear(obs_dim, act_dim)
+
+    def forward(self, obs, state_in):
+        state_out = state_in + 1.0
+        return self.linear(obs) + state_out[:, :1], state_out
+
+
+def test_load_recurrent_onnx_keeps_and_resets_its_state(tmp_path, monkeypatch):
+    pytest.importorskip("onnxscript")
+    from onnx_policy import write_onnx
+
+    mod = load_script(monkeypatch)
+    width = FRAME + 3
+    module = _Recurrent(width, 3)
+    path = str(tmp_path / "policy.onnx")
+    write_onnx(path, module, width, 3, {"algorithm": "test"}, state_shape=(2,))
+    loaded = mod.load_policy(path, width, 3)
+    assert loaded.is_recurrent
+    obs = torch.randn(1, width)
+    with torch.no_grad():
+        first, second = loaded(obs), loaded(obs)
+        base = module.linear(obs)
+    assert torch.allclose(first, base + 1.0, atol=1e-5), "the width check's step was undone"
+    assert torch.allclose(second, base + 2.0, atol=1e-5)
+    loaded.reset()
+    assert torch.allclose(loaded(obs), base + 1.0, atol=1e-5)
 
 
 # ── Control modes: TrackingEnv._pre_physics_step on the radio ──────────────────
@@ -301,7 +340,7 @@ def test_records_one_row_per_step_against_the_scored_reference(tmp_path, monkeyp
     rec = controller.recorder
     assert rows["step"] == list(range(60))
     assert rec.obs_fields == mod.OBS_FIELDS and len(rec.obs_fields) == FRAME
-    seen = controller.agent.seen
+    seen = controller.policy.seen
     assert [list(r) for r in zip(*(rows[f] for f in rec.obs_fields))] == [pytest.approx(s) for s in seen]
     ref = controller.reference
     for step in (0, 30, 59):
@@ -725,7 +764,8 @@ def test_read_env_cfg_and_contract(tmp_path, monkeypatch):
 def _main_kwargs(mod, monkeypatch, argv, widths=None):
     made = []
     widths = [] if widths is None else widths
-    monkeypatch.setattr(mod, "load_agent", lambda path, dev, width, act: widths.append((width, act)) or object())
+    monkeypatch.setattr(mod, "load_policy", lambda path, width, act: widths.append((width, act))
+                        or types.SimpleNamespace(source="test"))
     monkeypatch.setattr(mod, "CrazyflieController",
                         lambda **kw: made.append(kw) or (_ for _ in ()).throw(_StopBeforeFlight()))
     monkeypatch.setattr(sys, "argv", ["exec_track"] + argv)
@@ -755,6 +795,7 @@ def test_cli_builds_the_command_of_the_run(tmp_path, monkeypatch, mode):
         assert command.thrust.max_scale == pytest.approx(1.5387, abs=1e-4) and command.thrust.hover_pct == 77.0
     assert kw["reference"].speed == pytest.approx(0.75)  # middle of (0.5, 1.0)
     assert kw["metadata"]["env_yaml"].endswith("env.yaml") and kw["metadata"]["env_yaml_sha256"]
+    assert kw["metadata"]["policy_source"] == "test"
 
 
 def test_cli_control_mode_flag(tmp_path, monkeypatch, caplog):
